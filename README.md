@@ -1,0 +1,205 @@
+# Robot UART Dashboard – ESP32 + J1 base + J2–J4 arm + J5 gripper
+
+Ứng dụng desktop Python/Tkinter điều khiển robot gồm **5 servo RC** với quy ước trục:
+
+| Trục | Chức năng | Góc logic mặc định | ESP32 GPIO |
+|---|---|---:|---:|
+| **J1** | Đế xoay / heading robot | −90°..+90° | GPIO13 |
+| **J2** | Khớp tay thứ nhất | −90°..+90° | GPIO14 |
+| **J3** | Khớp tay thứ hai | −90°..+90° | GPIO25 |
+| **J4** | Khớp tay thứ ba | −90°..+90° | GPIO26 |
+| **J5** | Servo gripper | 0°..180° | GPIO32 |
+
+`BASE` được chấp nhận như **bí danh của J1** để dễ đọc chương trình. BASE không phải một trục khác và không phải bí danh của J3. **J3 là khớp tay thứ hai.** GPIO27 tiếp tục dành cho đầu vào giám sát tiếp điểm E-stop phụ NC.
+
+> **Giả định phần cứng:** firmware dành cho năm servo RC điều khiển vị trí bằng PWM. Không dùng trực tiếp cho servo công nghiệp AC/BLDC hoặc driver servo có giao thức riêng.
+
+## 1. Dashboard
+
+- Slider jog riêng cho J1, J2, J3, J4 và J5.
+- La bàn/heading đọc setpoint J1 (BASE): 0° là hướng trước, góc dương quay theo chiều kim đồng hồ khi nhìn từ trên xuống.
+- Mô phỏng 2D nhìn nghiêng có **ba khâu tay J2–J4**; J1 được biểu diễn bằng la bàn. Màu đầu kẹp thay đổi theo mức mở/đóng J5.
+- Gripper J5 có slider mức đóng 0–100%, nút OPEN/CLOSE và hai góc OPEN/CLOSE có thể hiệu chuẩn.
+- Trình soạn chu trình, kiểm tra cú pháp, START/STOP/EMERGENCY, lưu/mở file `.rbt`, `.gcode`, `.txt`.
+- **Add checkpoint to program** tự thêm pose hiện tại của đủ năm trục thành một lệnh `MOVE`.
+- Lệnh nhanh: `WAIT 1.0`, `STOP`, `GRIP OPEN`, `GRIP CLOSE` và mẫu `MOVE`.
+- UART ASCII có request ID để ghép ACK đúng lệnh.
+- URDF là tùy chọn. Nếu nạp URDF, thứ tự các khớp quay cần là J1 base, J2, J3, J4 arm; revolute thứ năm (nếu có) được dùng cho J5 gripper.
+
+## 2. Cài đặt Python
+
+Yêu cầu Python 3.10+ và Tkinter.
+
+```bash
+python -m venv .venv
+```
+
+Windows:
+
+```bat
+.venv\Scripts\activate
+pip install -r requirements.txt
+python robot_dashboard.py
+```
+
+Linux/macOS:
+
+```bash
+source .venv/bin/activate
+pip install -r requirements.txt
+python robot_dashboard.py
+```
+
+Dashboard mặc định mở ở chế độ **Chỉ mô phỏng – không gửi UART**.
+
+## 3. Đấu nối ESP32 tham khảo
+
+| Chức năng | GPIO ESP32 | Ghi chú |
+|---|---:|---|
+| Servo J1 – base | 13 | PWM |
+| Servo J2 – arm joint 1 | 14 | PWM |
+| Servo J3 – arm joint 2 | 25 | PWM |
+| Servo J4 – arm joint 3 | 26 | PWM |
+| Servo J5 – gripper | 32 | PWM |
+| E-stop monitor | 27 | Tiếp điểm phụ NC đóng xuống GND khi khỏe |
+| Ground chung | GND | ESP32 và nguồn servo phải chung GND |
+
+Pinout trên là gợi ý cho ESP32 DevKit phổ biến; kiểm tra đúng biến thể board trước khi đấu nối. GPIO32 có PWM trên ESP32 cổ điển. Board ESP32-S2/S3/C3 có thể có pinout/tài nguyên PWM khác.
+
+**Nguồn servo:** không cấp servo từ chân 3V3 hoặc lấy dòng servo lớn từ USB/board. Dùng nguồn DC riêng với điện áp đúng datasheet và đủ dòng đỉnh/stall cho cả năm servo; nối chung GND nguồn servo và ESP32 để tham chiếu PWM. Đặt cầu chì và dây dẫn phù hợp dòng tải.
+
+### Dừng khẩn cấp
+
+GPIO27 chỉ giám sát một tiếp điểm phụ NC, không phải mạch dừng an toàn. Nút E-stop vật lý phải ngắt nguồn servo độc lập bằng mạch/relay/contactor được định mức đúng dòng. Không để ngắt nguồn phụ thuộc vào Python, USB, UART, ESP32 hoặc firmware. Việc detach PWM có thể làm servo mất lực giữ; đánh giá nguy cơ tải rơi/chuyển động trước khi triển khai.
+
+## 4. Nạp firmware
+
+1. Cài Arduino IDE 2.x và gói board ESP32 phù hợp.
+2. Cài thư viện **ESP32Servo** trong Library Manager.
+3. Mở `firmware_esp32/esp32_servo_controller/esp32_servo_controller.ino`.
+4. Chọn board/COM và kiểm tra GPIO, hướng quay, giới hạn cơ khí trước khi nạp.
+5. Firmware dùng USB Serial mặc định: 115200 baud, 8-N-1, newline.
+6. ESP32 khởi động ở trạng thái DISARMED; servo chỉ được attach PWM sau lệnh ARM.
+
+Nếu dùng UART TTL riêng thay USB Serial, nối TX↔RX, RX↔TX và GND chung; ESP32 dùng mức logic 3.3 V. Không nối RS-232 ±12 V trực tiếp.
+
+## 5. Hiệu chuẩn servo
+
+J1–J4 dùng góc logic −90°..+90° và chuyển sang góc servo vật lý theo:
+
+```text
+physical_angle = CENTER_DEG[axis] + DIRECTION[axis] * logical_angle
+```
+
+J5 dùng góc servo trực tiếp 0°..180°. Mảng hiệu chuẩn nằm ở đầu firmware:
+
+- `SERVO_PINS[]`: thứ tự J1, J2, J3, J4, J5.
+- `CENTER_DEG[]`, `DIRECTION[]`: tâm và chiều J1–J4.
+- `LOGICAL_MIN[]`, `LOGICAL_MAX[]`: giới hạn phần mềm từng servo.
+- `SERVO_MIN_US[]`, `SERVO_MAX_US[]`: dải xung PWM từng servo.
+
+Các giới hạn −90°..+90° và 0°..180° chỉ là giá trị khởi đầu, không đảm bảo an toàn cho cơ cấu thực tế. Bắt đầu không tải, kiểm tra từng servo với giới hạn nhỏ; hiệu chuẩn góc giữa, chiều quay, điểm chặn cơ khí và xung PWM. Đặt cả giới hạn dashboard trong `config.json` và firmware cho nhất quán.
+
+### Gripper J5
+
+- `0%`: đặt J5 về OPEN angle.
+- `100%`: đặt J5 về CLOSE angle.
+- Mức ở giữa nội suy giữa hai góc endpoint.
+- Nút toggle chuyển giữa OPEN và CLOSE.
+- Mặc định OPEN=90°, CLOSE=45° chỉ là giá trị ví dụ; cần hiệu chuẩn khi không tải.
+
+Thanh 0–100% là **vị trí đóng được yêu cầu**, không phải lực kẹp đo được. Servo RC PWM tiêu chuẩn không cung cấp phản hồi lực/vị trí thực.
+
+## 6. Cú pháp chương trình
+
+```gcode
+# J1 = base rotation; BASE is an alias for J1
+# J2/J3/J4 = three arm joints; J5 = gripper
+MOVE J1=0 J2=0 J3=0 J4=0 J5=90
+WAIT 0.3
+
+MOVE J1=35 J2=25 J3=20 J4=-15
+GRIP CLOSE
+WAIT 0.5
+
+MOVE J1=-40 J2=-20 J3=35 J4=10
+GRIP OPEN
+WAIT 0.5
+MOVE J1=0 J2=0 J3=0 J4=0
+STOP
+```
+
+| Lệnh | Ý nghĩa |
+|---|---|
+| `J1 30` hoặc `BASE 30` | Quay đế / heading đến +30° |
+| `J2 -20` | Khớp tay thứ nhất đến −20° |
+| `J3 45` | Khớp tay thứ hai đến +45° |
+| `J4 10` | Khớp tay thứ ba đến +10° |
+| `J5 25` | Servo gripper đến góc vật lý 25° |
+| `MOVE J1=30 J2=-20 J3=45 J4=10 J5=25` | Ra lệnh nhiều servo đồng thời |
+| `MOVE BASE=30 J2=...` | BASE là bí danh của J1; không viết cả BASE và J1 cùng một MOVE |
+| `GRIP OPEN` / `GRIP CLOSE` | Dùng OPEN/CLOSE angle đã cấu hình cho J5 |
+| `WAIT 1.0` | Chờ 1 giây ở máy tính rồi chạy dòng sau |
+| `STOP` | Kết thúc chu trình tại dòng này |
+| `# comment` hoặc `; comment` | Chú thích |
+
+**Lưu ý tương thích:** quy ước cũ `BASE/J3` đã bị loại bỏ. Trong bản này, `BASE` luôn là J1; `J3` luôn là khớp tay thứ hai. Hãy cập nhật các file chu trình cũ nếu trước đây bạn đã dùng J3 làm trục đế xoay.
+
+## 7. Checkpoint và lệnh nhanh
+
+1. Dùng slider J1, J2, J3, J4 và J5 để đưa robot tới tư thế cần lưu.
+2. Nhấn **Add checkpoint to program**.
+3. Dashboard chèn một comment và lệnh tương tự:
+
+```gcode
+# CHECKPOINT – captured from manual controls
+MOVE J1=12.0 J2=-8.0 J3=35.0 J4=10.0 J5=22.5
+```
+
+Checkpoint lấy **setpoint trên dashboard**. Với servo không có encoder/feedback, đây không phải phép đo góc thực độc lập.
+
+## 8. ASCII UART
+
+Mặc định 115200 baud, 8-N-1, kết thúc dòng bằng newline. Dashboard thêm request ID:
+
+```text
+@0042 MOVE J1=30 J2=-20 J3=45 J4=10 J5=25
+@0043 J1 30
+@0044 BASE -10
+@0045 J5 25
+@0046 STOP
+@0047 ESTOP
+@0048 RESET
+@0049 ARM
+@0050 STATUS
+```
+
+Phản hồi STATUS ví dụ:
+
+```text
+STATUS @50 ARMED=1 ESTOP=0 J1=30.0 J2=-20.0 J3=45.0 J4=10.0 J5=25.0
+```
+
+- `OK @id` cho chuyển động được gửi khi setpoint PWM firmware đi hết ramp tới mục tiêu, không chứng minh servo vật lý đã tới vị trí.
+- `STATUS` trả setpoint J1–J5. Heading hiển thị từ J1.
+- `STOP` hủy ramp đang chạy và giữ setpoint hiện tại.
+- `ESTOP` khóa lệnh và detach PWM; cần E-stop phần cứng độc lập.
+- `RESET` chỉ xóa latch khi tiếp điểm NC đang khỏe; sau RESET cần ARM thủ công.
+- ESP32 boot DISARMED.
+
+## 9. Kiểm thử
+
+```bash
+python -m py_compile robot_dashboard.py test_parser.py
+python -m unittest -v
+```
+
+Unit tests kiểm tra đúng mapping J1–J5, alias BASE→J1, MOVE đa trục, giới hạn góc, gripper OPEN/CLOSE, STATUS parsing và UART request-ID ACK. Các test Python không thay thế biên dịch firmware bằng Arduino IDE hoặc thử nghiệm với ESP32/servo thật.
+
+## 10. Giới hạn và an toàn
+
+- Heading, slider và checkpoint là setpoint; chưa có phản hồi vị trí thực.
+- Mô phỏng 2D là hình minh họa 3 khâu tay, không phải mô hình động học chính xác hoặc URDF.
+- `WAIT` chạy ở máy tính. Servo RC có thể chưa ổn định cơ học ngay khi ACK hoàn tất ramp PWM.
+- Bắt đầu thử không tải, tốc độ thấp và hành trình nhỏ; kiểm tra từng servo trước khi lắp tải.
+- Không dùng 100% gripper như “lực tối đa” nếu chưa có cảm biến và giới hạn lực độc lập.

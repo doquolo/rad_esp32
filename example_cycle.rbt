@@ -1,0 +1,20 @@
+# Robot axis mapping:
+# J1 = rotating base / heading (BASE is an accepted alias for J1)
+# J2 = first arm joint; J3 = second arm joint; J4 = third arm joint
+# J5 = gripper servo (direct angle; GRIP OPEN/CLOSE use dashboard endpoints)
+MOVE J1=0 J2=0 J3=0 J4=0 J5=90
+WAIT 0.3
+
+# Move base and three arm joints to a pick pose
+MOVE J1=35 J2=25 J3=20 J4=-15
+GRIP CLOSE
+WAIT 0.5
+
+# Move to a place pose
+MOVE J1=-40 J2=-20 J3=35 J4=10
+GRIP OPEN
+WAIT 0.5
+
+# Return to the home pose
+MOVE J1=0 J2=0 J3=0 J4=0
+STOP

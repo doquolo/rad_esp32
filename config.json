@@ -1,0 +1,34 @@
+{
+  "controller": "ESP32",
+  "servo_type": "hobby_servo_pwm",
+  "servo_count": 5,
+  "rotary_axis_count": 4,
+  "arm_joint_count": 3,
+  "base_axis": 1,
+  "gripper_axis": 5,
+  "axis_labels": [
+    "J1_BASE",
+    "J2_ARM_1",
+    "J3_ARM_2",
+    "J4_ARM_3",
+    "J5_GRIPPER"
+  ],
+  "servo_gpio": {
+    "J1_BASE": 13,
+    "J2": 14,
+    "J3": 25,
+    "J4": 26,
+    "J5_GRIPPER": 32
+  },
+  "estop_monitor_gpio": 27,
+  "heading_zero": "robot_forward",
+  "heading_positive": "clockwise",
+  "min_deg": -90.0,
+  "max_deg": 90.0,
+  "gripper_min_deg": 0.0,
+  "gripper_max_deg": 180.0,
+  "gripper_open_deg": 180.0,
+  "gripper_close_deg": 13.0,
+  "baud": 115200,
+  "protocol": "ASCII_UART_LF"
+}

@@ -1,0 +1,15 @@
+# CHECKPOINT – captured from manual controls
+MOVE J1=13.0 J2=-90.0 J3=90.0 J4=-32.0 J5=180.0
+WAIT 1.0
+GRIP OPEN
+# CHECKPOINT – captured from manual controls
+MOVE J1=13.0 J2=40.0 J3=80.0 J4=80.0 J5=180.0
+WAIT 1.0
+GRIP CLOSE
+# CHECKPOINT – captured from manual controls
+MOVE J1=-76.0 J2=47.0 J3=76.0 J4=80.0 J5=180.0
+GRIP OPEN
+# CHECKPOINT – captured from manual controls
+MOVE J1=-76.0 J2=-40.0 J3=90.0 J4=80.0 J5=180.0
+# CHECKPOINT – captured from manual controls
+MOVE J1=19.0 J2=-40.0 J3=90.0 J4=80.0 J5=180.0
