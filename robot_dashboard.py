@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Robot UART Dashboard for ESP32: J1 base, J2-J4 arm, J5 gripper.
 
+Modes: joint program editor (below) and IK mode (XYZ jog + waypoint paths, hand kept level).
+
 ASCII UART protocol, newline terminated, 115200 baud by default:
   @0001 J1 30                 (base rotation; BASE is an alias for J1)
   @0002 MOVE J1=30 J2=-20 J3=45 J4=10 J5=30
@@ -18,6 +20,7 @@ import re
 import threading
 import time
 import tkinter as tk
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -151,6 +154,346 @@ def parse_status_angles(line: str) -> dict[int, float]:
     return found
 
 
+# --------------------------------------------------------------------------
+# Inverse kinematics (pure Python, no numpy): J1 yaw + three parallel pitch
+# joints J2/J3/J4, with the hand kept parallel to the ground.
+# Geometry is taken from rad_v1.urdf (built in below; another URDF can be
+# loaded in the IK tab).
+#
+# World frame used by the IK mode (origin on the J1 axis, at the J1 height):
+#   +Z = up, +X = the direction the arm reaches when J1 = 0 (robot front),
+#   +Y = left.  J1 > 0 turns clockwise seen from above (same as the heading).
+# --------------------------------------------------------------------------
+IK_JOINT_LABELS = ("J1", "J2", "J3", "J4")
+IK_JUMP_CONFIRM_DEG = 30.0     # ask before a single move swings a joint more than this
+IK_PATH_JUMP_WARN_DEG = 25.0   # per-sample joint change that hints at an IK branch flip
+IK_MAX_PATH_SAMPLES = 4000
+
+
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _unit(v):
+    n = math.sqrt(_dot(v, v))
+    return tuple(x / n for x in v)
+
+
+def _rot2(v, a):
+    c, s = math.cos(a), math.sin(a)
+    return (c * v[0] - s * v[1], s * v[0] + c * v[1])
+
+
+def _wrap_pi(a: float) -> float:
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+@dataclass
+class UrdfJoint:
+    name: str
+    xyz: tuple
+    axis: tuple
+    lower: float
+    upper: float
+
+
+# urdf_radv1/rad_v1/urdf/rad_v1.urdf: Revolute_1 = J1 yaw, Revolute_6 = J2, Revolute_7 = J3, Revolute_5 = J4 (wrist)
+RAD_V1_JOINTS = [
+    UrdfJoint("Revolute_1", (-6.24103e-08, -6.65354e-08, 0.0369999), (3.09269e-08, 8.53245e-07, -1.0), -1.5708, 1.5708),
+    UrdfJoint("Revolute_6", (8.25583e-06, 0.0305012, 0.029499), (3.6001e-07, 1.0, 2.93353e-08), -1.5708, 1.5708),
+    UrdfJoint("Revolute_7", (2.09108e-08, 6.19833e-09, 0.09), (3.6001e-07, 1.0, 2.93353e-08), -1.5708, 1.5708),
+    UrdfJoint("Revolute_5", (0.0827028, -0.00749997, 0.0355), (-3.6001e-07, 1.0, -2.93353e-08), -1.5708, 1.5708),
+]
+
+
+@dataclass
+class ArmGeometry:
+    names: list
+    limits: list          # [(lo, hi)] radians, URDF joint space, for the 4 joints
+    p2: tuple             # J2 pivot from the yaw axis: (radial, up)
+    l1: tuple             # J2 -> J3 (elbow), (radial, up)
+    l2: tuple             # J3 -> J4 (wrist), (radial, up)
+    lat: tuple            # sideways offsets of J2, J3, J4 along the pitch axis
+    s1: float             # +-1: yaw joint sense relative to "up"
+    sp: tuple             # +-1 for each pitch joint relative to the pitch axis
+    reach_sign: float     # -1 if the arm reaches towards -radial when J1 = 0
+    base: tuple = (0.0, 0.0, 0.0)   # J1 joint origin in the base_link frame as (radial, lateral, up)
+
+
+def geometry_from_joints(js) -> ArmGeometry:
+    if len(js) != 4:
+        raise ValueError("Cần đúng 4 khớp quay (yaw + 3 khớp gập).")
+    a1 = _unit(js[0].axis)
+    u = a1 if _dot(js[1].xyz, a1) >= 0 else tuple(-v for v in a1)   # 'up' in the yaw frame
+    n = _unit(js[1].axis)
+    if abs(_dot(n, u)) > 1e-3:
+        raise ValueError("Trục khớp gập J2 không vuông góc với trục đế J1.")
+    for j in js[2:]:
+        if abs(abs(_dot(_unit(j.axis), n)) - 1.0) > 1e-3:
+            raise ValueError(f"Khớp {j.name} không song song với khớp {js[1].name}.")
+    n = _unit(tuple(nv - _dot(n, u) * uv for nv, uv in zip(n, u)))
+    r = _cross(u, n)
+
+    def planar(v):
+        return (_dot(v, r), _dot(v, u))
+
+    s1 = 1.0 if _dot(a1, u) > 0 else -1.0
+    sp = tuple(1.0 if _dot(_unit(j.axis), n) > 0 else -1.0 for j in js[1:])
+    p2, l1, l2 = planar(js[1].xyz), planar(js[2].xyz), planar(js[3].xyz)
+    base = (_dot(js[0].xyz, r), _dot(js[0].xyz, n), _dot(js[0].xyz, u))   # URDF origin -> J1 axis
+    lat = tuple(_dot(j.xyz, n) for j in js[1:])
+    # Which way does the arm reach at J1 = 0?  Look at the wrist in the middle of its range.
+    th2 = sp[0] * 0.5 * (js[1].lower + js[1].upper)
+    th3 = sp[1] * 0.5 * (js[2].lower + js[2].upper)
+    pb = _rot2(l1, th2)
+    pc = (p2[0] + pb[0] + _rot2(l2, th2 + th3)[0], 0.0)
+    return ArmGeometry([j.name for j in js], [(j.lower, j.upper) for j in js], p2, l1, l2, lat, s1, sp,
+                       -1.0 if pc[0] < 0 else 1.0, base)
+
+
+def default_geometry() -> ArmGeometry:
+    return geometry_from_joints(RAD_V1_JOINTS)
+
+
+def parse_urdf_geometry(path: str) -> ArmGeometry:
+    root = ET.parse(path).getroot()
+
+    def floats(text, default):
+        return tuple(float(v) for v in (text if text is not None else default).split())
+
+    joints = []
+    for el in root.findall("joint"):
+        o, a, lim = el.find("origin"), el.find("axis"), el.find("limit")
+        lo, hi = -math.pi, math.pi
+        if lim is not None and el.get("type") == "revolute" and lim.get("lower") is not None:
+            lo, hi = float(lim.get("lower")), float(lim.get("upper"))
+        joints.append((el.get("type"), el.find("parent").get("link"), el.find("child").get("link"),
+                       UrdfJoint(el.get("name"), floats(o.get("xyz") if o is not None else None, "0 0 0"),
+                                 floats(a.get("xyz") if a is not None else None, "1 0 0"), lo, hi),
+                       floats(o.get("rpy") if o is not None else None, "0 0 0")))
+    children = {j[2] for j in joints}
+    cur = next(l.get("name") for l in root.findall("link") if l.get("name") not in children)
+    chain = []
+    while True:
+        nxt = [j for j in joints if j[1] == cur]
+        if not nxt:
+            break
+        chain.append(nxt[0])
+        cur = nxt[0][2]
+    if any(j[0] == "fixed" for j in chain):
+        raise ValueError("URDF có khớp fixed trong chuỗi – chưa được hỗ trợ.")
+    active = [j for j in chain if j[0] in ("revolute", "continuous")]
+    if len(active) != 4:
+        raise ValueError(f"URDF có {len(active)} khớp quay; cần 4 (J1 yaw + J2/J3/J4 gập).")
+    if any(abs(v) > 1e-6 for j in active for v in j[4]):
+        raise ValueError("Origin của khớp có rpy khác 0 – chưa được hỗ trợ.")
+    return geometry_from_joints([j[3] for j in active])
+
+
+class ArmIK:
+    """Closed-form IK: yaw + 3 parallel pitch joints with q2+q3+q4 = hand pitch (level)."""
+
+    def __init__(self, geom: ArmGeometry):
+        self.geom = geom
+        self.limits = list(geom.limits)
+        self.level = 0.0          # radians; hand pitch that counts as "parallel to the ground"
+        self.trim = 0.0           # radians; Revolute_5 (J4) pitch added on top of `level`; never moves the TCP
+        self.set_tool(0.0, 0.0, 0.0)
+
+    def set_tool(self, forward: float, up: float, left: float) -> None:
+        """Tool point relative to the wrist (J4 axis), metres, in the hand frame."""
+        g = self.geom
+        self.tp = (g.reach_sign * forward, up)
+        self.tn = -g.reach_sign * left
+        self.d = sum(g.lat) + self.tn
+        self.origin = self._from_yaw(*g.base)   # J1 axis point in the URDF (base_link) frame
+
+    def reach(self) -> float:
+        g = self.geom
+        return (math.hypot(*g.l1) + math.hypot(*g.l2) + math.hypot(*self.tp)
+                + math.hypot(*g.p2) + abs(self.d))
+
+    # world <-> yaw-joint frame (x radial, z lateral, h up)
+    def _yaw_frame(self, p):
+        rs = self.geom.reach_sign
+        return rs * p[0], -rs * p[1], p[2]
+
+    def _from_yaw(self, x, z, h):
+        rs = self.geom.reach_sign
+        return (rs * x, -rs * z, h)
+
+    def _fit(self, q, ref):
+        out = []
+        for i, (qi, ri) in enumerate(zip(q, ref)):
+            lo, hi = self.limits[i]
+            cands = [c for c in (_wrap_pi(qi) + k * 2 * math.pi for k in (-1, 0, 1))
+                     if lo - 1e-6 <= c <= hi + 1e-6]
+            if not cands:
+                return None, i
+            out.append(min(cands, key=lambda c: abs(c - ri)))
+        return out, None
+
+    def solve(self, target, q_ref):
+        """target: (x, y, z) metres. Returns (q radians [4], "ok") or (None, message)."""
+        g = self.geom
+        x, z, h = self._yaw_frame(tuple(t - o for t, o in zip(target, self.origin)))
+        rho = math.hypot(x, z)
+        if rho <= abs(self.d) + 1e-9:
+            return None, "Quá gần trục đế J1"
+        alpha, g0 = math.atan2(z, x), math.asin(self.d / rho)
+        pitch = self.level + self.trim                  # hand pitch: level (parallel to ground) + J4 trim
+        tpl = _rot2(self.tp, pitch)
+        l1, l2 = math.hypot(*g.l1), math.hypot(*g.l2)
+        b1, b2 = math.atan2(g.l1[1], g.l1[0]), math.atan2(g.l2[1], g.l2[0])
+        sols, blocked, reachable = [], set(), False
+        for gam in (g0, math.pi - g0):                  # arm in front / folded over the top
+            q1 = -g.s1 * (alpha - gam)
+            ax = rho * math.cos(gam) - g.p2[0] - tpl[0]
+            ay = h - g.p2[1] - tpl[1]
+            c = (ax * ax + ay * ay - l1 * l1 - l2 * l2) / (2 * l1 * l2)
+            if abs(c) > 1 + 1e-9:
+                continue
+            reachable = True
+            for sg in (1, -1):                          # elbow branches
+                gg = sg * math.acos(max(-1.0, min(1.0, c)))
+                th_a = math.atan2(ay, ax) - math.atan2(l2 * math.sin(gg), l1 + l2 * math.cos(gg))
+                t2 = th_a - b1
+                t3 = gg - b2 + b1
+                wrist_pitch = t2 + t3
+                t4 = pitch - wrist_pitch             # keep the tool parallel to the ground
+                q, bad = self._fit([q1, t2 * g.sp[0], t3 * g.sp[1], t4 * g.sp[2]], q_ref)
+                if q is None:
+                    blocked.add(IK_JOINT_LABELS[bad])
+                elif abs(sum(g.sp[i] * q[i + 1] for i in range(3)) - pitch) > 1e-7:
+                    blocked.add("J4")
+                else:
+                    sols.append(q)
+        if not sols:
+            if reachable:
+                return None, "Vượt giới hạn khớp " + ", ".join(sorted(blocked))
+            return None, "Ngoài tầm với"
+        return min(sols, key=lambda s: sum((a - b) ** 2 for a, b in zip(s, q_ref))), "ok"
+
+    def fk(self, q):
+        """Points in the world frame: [J1 axis, J2 pivot, elbow, wrist, tool]."""
+        g = self.geom
+        psi = -g.s1 * q[0]
+        c, s = math.cos(psi), math.sin(psi)
+        p, lat = g.p2, g.lat[0]
+        pts = [(p, lat)]
+        a = g.sp[0] * q[1]
+        v = _rot2(g.l1, a)
+        p, lat = (p[0] + v[0], p[1] + v[1]), lat + g.lat[1]
+        pts.append((p, lat))
+        a += g.sp[1] * q[2]
+        v = _rot2(g.l2, a)
+        p, lat = (p[0] + v[0], p[1] + v[1]), lat + g.lat[2]
+        pts.append((p, lat))
+        a += g.sp[2] * q[3]
+        v = _rot2(self.tp, a)
+        p, lat = (p[0] + v[0], p[1] + v[1]), lat + self.tn
+        pts.append((p, lat))
+        ox, oy, oz = self.origin
+        out = [self.origin]
+        for (rad, up), side in pts:
+            px, py, pz = self._from_yaw(rad * c - side * s, rad * s + side * c, up)
+            out.append((px + ox, py + oy, pz + oz))
+        return out
+
+    def tool_point(self, q):
+        return self.fk(q)[-1]
+
+    def hand_pitch(self, q):
+        """Absolute hand pitch (rad) = signed sum of the three parallel pitch joints."""
+        return sum(self.geom.sp[i] * q[i + 1] for i in range(3))
+
+
+def sine_wave_instructions(centers, amplitudes, samples: int = 48, cycles: float = 2.0,
+                           min_deg: float = DEFAULT_MIN_DEG,
+                           max_deg: float = DEFAULT_MAX_DEG) -> list[Instruction]:
+    """Create a finite three-axis J2/J3/J4 sine-wave test sequence."""
+    if len(centers) != 3 or len(amplitudes) != 3:
+        raise ValueError("Cần đúng 3 giá trị tâm và biên độ cho J2/J3/J4.")
+    if samples < 2 or cycles <= 0:
+        raise ValueError("Số mẫu phải từ 2 và số chu kỳ phải dương.")
+    if any(amplitude < 0 for amplitude in amplitudes):
+        raise ValueError("Biên độ không được âm.")
+    if any(center - abs(amplitude) < min_deg or center + abs(amplitude) > max_deg
+           for center, amplitude in zip(centers, amplitudes)):
+        raise ValueError(f"Sine wave vượt giới hạn servo {min_deg:g}°..{max_deg:g}°.")
+    out = []
+    for sample in range(samples):
+        phase = 2.0 * math.pi * cycles * sample / samples
+        values = [center + amplitude * math.sin(phase)
+                  for center, amplitude in zip(centers, amplitudes)]
+        joints = {axis: round(value, 1) + 0.0 for axis, value in zip((2, 3, 4), values)}
+        raw = "MOVE " + " ".join(f"J{axis}={value:.1f}" for axis, value in joints.items())
+        out.append(Instruction("move", raw, joints))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Path interpolation between waypoints
+# --------------------------------------------------------------------------
+def _lerp3(a, b, t):
+    return tuple(x + (y - x) * t for x, y in zip(a, b))
+
+
+def _catmull_rom(p0, p1, p2, p3, t):
+    t2, t3 = t * t, t * t * t
+    return tuple(0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3)
+                 for a, b, c, d in zip(p0, p1, p2, p3))
+
+
+def sample_path(points, spline: bool, step: float, closed: bool = False):
+    """Interpolate between waypoints. Returns [(xyz, waypoint_index or None)], spaced ~step metres
+    apart (equal arc length inside each segment) and always passing exactly through every waypoint."""
+    pts = [tuple(p) for p in points]
+    n = len(pts)
+    if n == 0:
+        return []
+    if n == 1:
+        return [(pts[0], 0)]
+    step = max(step, 1e-4)
+
+    def P(i):
+        if closed:
+            return pts[i % n]
+        if i < 0:
+            return tuple(2 * a - b for a, b in zip(pts[0], pts[1]))
+        if i >= n:
+            return tuple(2 * a - b for a, b in zip(pts[-1], pts[-2]))
+        return pts[i]
+
+    out = []
+    for s in range(n if closed else n - 1):
+        p0, p1, p2, p3 = P(s - 1), P(s), P(s + 1), P(s + 2)
+        fine = 24 if spline else 1
+        poly = [(_catmull_rom(p0, p1, p2, p3, k / fine) if spline else _lerp3(p1, p2, k / fine))
+                for k in range(fine + 1)]
+        cum = [0.0]
+        for a, b in zip(poly, poly[1:]):
+            cum.append(cum[-1] + math.dist(a, b))
+        length = cum[-1]
+        m = max(1, math.ceil(length / step)) if length > 1e-9 else 1
+        if len(out) + m > IK_MAX_PATH_SAMPLES:
+            raise ValueError(f"Quá nhiều mẫu (> {IK_MAX_PATH_SAMPLES}); hãy tăng bước nội suy.")
+        j = 0
+        for k in range(m):
+            d = length * k / m
+            while j < len(poly) - 2 and cum[j + 1] < d:
+                j += 1
+            seg = cum[j + 1] - cum[j]
+            out.append((_lerp3(poly[j], poly[j + 1], (d - cum[j]) / seg if seg > 1e-12 else 0.0),
+                        s if k == 0 else None))
+    out.append((pts[0], 0) if closed else (pts[-1], n - 1))
+    return out
+
+
 class SerialLink:
     """Serial reader thread; Tkinter is only touched through the event queue."""
     def __init__(self, on_event):
@@ -244,13 +587,17 @@ class SerialLink:
 
 
 class PyBulletViewer:
-    """Optional URDF viewer. Not needed for the built-in 2D schematic arm."""
-    def __init__(self):
+    """Optional real-time URDF/STL viewer and 3D waypoint picker."""
+    def __init__(self, on_pick=None):
         self.p = None
         self.client = None
         self.robot_id = None
         self.joint_ids: list[int] = []
         self.urdf_path: str | None = None
+        self.on_pick = on_pick
+        self._last_mouse_down = False
+        self.trajectory_ids: list[int] = []
+        self.point_ids: list[int] = []
 
     @property
     def loaded(self) -> bool:
@@ -260,15 +607,20 @@ class PyBulletViewer:
         try:
             import pybullet as p  # type: ignore
         except Exception as exc:
-            raise RuntimeError("Mô phỏng URDF là tùy chọn. Cài thêm: pip install pybullet") from exc
+            raise RuntimeError("Mô phỏng URDF/STL cần pybullet. Cài thêm: pip install pybullet") from exc
         self.close()
         self.p = p
         self.client = p.connect(p.GUI)
+        if self.client < 0:
+            raise RuntimeError("Không mở được cửa sổ PyBullet 3D.")
+        p.setAdditionalSearchPath(str(Path(path).resolve().parent), physicsClientId=self.client)
         p.setGravity(0, 0, -9.81, physicsClientId=self.client)
         p.setTimeStep(1.0 / 240.0, physicsClientId=self.client)
-        self.robot_id = p.loadURDF(path, useFixedBase=True, flags=p.URDF_USE_INERTIA_FROM_FILE,
+        p.configureDebugVisualizer(p.COV_ENABLE_GUI, 1, physicsClientId=self.client)
+        self.robot_id = p.loadURDF(str(Path(path).resolve()), useFixedBase=True,
+                                   flags=p.URDF_USE_INERTIA_FROM_FILE,
                                    physicsClientId=self.client)
-        self.urdf_path = path
+        self.urdf_path = str(Path(path).resolve())
         self.joint_ids = []
         names = []
         for i in range(p.getNumJoints(self.robot_id, physicsClientId=self.client)):
@@ -278,7 +630,9 @@ class PyBulletViewer:
                 names.append(info[1].decode("utf-8", errors="replace"))
         if len(self.joint_ids) < joint_count:
             self.close()
-            raise RuntimeError(f"URDF chỉ có {len(names)} khớp quay; cần ít nhất {joint_count} (J1 base + J2/J3/J4 arm).")
+            raise RuntimeError(f"URDF chỉ có {len(names)} khớp quay; cần ít nhất {joint_count}.")
+        p.resetDebugVisualizerCamera(cameraDistance=0.45, cameraYaw=45, cameraPitch=-30,
+                                     cameraTargetPosition=(0, 0, 0.1), physicsClientId=self.client)
         return names[:max(joint_count, min(5, len(names)))]
 
     def set_angles(self, angles: dict[int, float]) -> None:
@@ -289,6 +643,64 @@ class PyBulletViewer:
                 self.p.resetJointState(self.robot_id, self.joint_ids[idx - 1], math.radians(degrees),
                                        physicsClientId=self.client)
         self.p.stepSimulation(physicsClientId=self.client)
+
+    def set_trajectory(self, points) -> None:
+        if not self.loaded or not self.p:
+            return
+        for debug_id in self.trajectory_ids + self.point_ids:
+            self.p.removeUserDebugItem(debug_id, physicsClientId=self.client)
+        self.trajectory_ids, self.point_ids = [], []
+        pts = [tuple(p) for p in points]
+        for a, b in zip(pts, pts[1:]):
+            self.trajectory_ids.append(self.p.addUserDebugLine(a, b, lineColorRGB=[0.1, 0.8, 0.35],
+                                                                lineWidth=3, lifeTime=0,
+                                                                physicsClientId=self.client))
+        for point in pts:
+            self.point_ids.append(self.p.addUserDebugText("•", point, textColorRGB=[1, 0.5, 0],
+                                                          textSize=1.5, lifeTime=0,
+                                                          physicsClientId=self.client))
+
+    def poll_pick(self, plane_z: float) -> None:
+        if not self.loaded or not self.p or not self.on_pick:
+            return
+        try:
+            events = self.p.getMouseEvents(physicsClientId=self.client)
+            down = getattr(self.p, "MOUSE_BUTTON_IS_DOWN", 1)
+            for event in events:
+                if len(event) < 5 or event[0] != 2 or event[3] != 0 or not (event[4] & down):
+                    continue
+                if self._last_mouse_down:
+                    continue
+                point = self._screen_point_on_plane(event[1], event[2], plane_z)
+                if point is not None:
+                    self.on_pick(point)
+                self._last_mouse_down = True
+                return
+            self._last_mouse_down = False
+        except Exception:
+            self._last_mouse_down = False
+
+    def _screen_point_on_plane(self, mouse_x: int, mouse_y: int, plane_z: float):
+        info = self.p.getDebugVisualizerCamera(physicsClientId=self.client)
+        width, height, projection = info[0], info[1], info[3]
+        target = tuple(info[11])
+        forward = _unit(tuple(info[5]))
+        distance = float(info[10])
+        camera = tuple(target[i] - forward[i] * distance for i in range(3))
+        world_up = (0.0, 0.0, 1.0)
+        right = _unit(_cross(forward, world_up))
+        up = _unit(_cross(right, forward))
+        ndc_x = 2.0 * float(mouse_x) / max(width, 1) - 1.0
+        ndc_y = 1.0 - 2.0 * float(mouse_y) / max(height, 1)
+        fx, fy = float(projection[0]), float(projection[5])
+        direction = _unit(tuple(forward[i] + right[i] * ndc_x / fx + up[i] * ndc_y / fy
+                                for i in range(3)))
+        if abs(direction[2]) < 1e-9:
+            return None
+        t = (plane_z - camera[2]) / direction[2]
+        if t <= 0:
+            return None
+        return tuple(camera[i] + t * direction[i] for i in range(3))
 
     def close(self) -> None:
         if self.p and self.client is not None:
@@ -301,6 +713,7 @@ class PyBulletViewer:
         self.robot_id = None
         self.joint_ids = []
         self.urdf_path = None
+        self.trajectory_ids, self.point_ids = [], []
 
 
 class RobotDashboard:
@@ -313,7 +726,7 @@ class RobotDashboard:
 
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.serial_link = SerialLink(self.events.put)
-        self.viewer = PyBulletViewer()
+        self.viewer = PyBulletViewer(self._ik_add_3d_point)
         self.joint_count = DEFAULT_JOINTS
         self.min_deg, self.max_deg = DEFAULT_MIN_DEG, DEFAULT_MAX_DEG
         self.joint_vars: list[tk.DoubleVar] = []
@@ -341,7 +754,9 @@ class RobotDashboard:
         self.urdf_var = tk.StringVar(value="Mô phỏng 2D: BASE/J1 + 3 khớp tay J2–J4; J5 đổi màu đầu kẹp (chưa cần URDF)")
         self.heading_var = tk.StringVar(value="0.0°  |  N")
 
+        self._ik_init_state()
         self._load_config()
+        self._load_ik_config()
         self._build_ui()
         self.refresh_ports()
         self._draw_arm()
@@ -404,6 +819,7 @@ class RobotDashboard:
             "gripper_close_deg": self.gripper_close_deg,
             "baud": int(self.baud_var.get() or DEFAULT_BAUD),
             "protocol": "ASCII_UART_LF",
+            "ik": self._ik_config_dict(),
         }
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
@@ -465,14 +881,23 @@ class RobotDashboard:
         ttk.Button(jog_panel, text="Tải URDF (tùy chọn)…", command=self.load_urdf).pack(fill="x", pady=(7, 3))
         ttk.Label(jog_panel, textvariable=self.urdf_var, wraplength=390, foreground="#555").pack(anchor="w")
 
-        file_bar = ttk.Frame(code_panel)
+        self.mode_nb = ttk.Notebook(code_panel)
+        self.mode_nb.pack(fill="both", expand=True)
+        self.prog_tab = ttk.Frame(self.mode_nb, padding=(0, 6, 0, 0))
+        self.ik_tab = ttk.Frame(self.mode_nb, padding=(0, 6, 0, 0))
+        self.mode_nb.add(self.prog_tab, text="  CHƯƠNG TRÌNH (JOINT)  ")
+        self.mode_nb.add(self.ik_tab, text="  IK – TỌA ĐỘ XYZ & PATH  ")
+        self._build_ik_tab(self.ik_tab)
+        self.mode_nb.bind("<<NotebookTabChanged>>", self._on_mode_changed)
+
+        file_bar = ttk.Frame(self.prog_tab)
         file_bar.pack(fill="x")
         ttk.Label(file_bar, text="CHƯƠNG TRÌNH CHU TRÌNH", font=("Segoe UI", 11, "bold")).pack(side="left")
         ttk.Button(file_bar, text="Mở", command=self.open_file).pack(side="right", padx=2)
         ttk.Button(file_bar, text="Lưu", command=self.save_file).pack(side="right", padx=2)
         ttk.Button(file_bar, text="Lưu thành…", command=self.save_file_as).pack(side="right", padx=2)
 
-        quick_bar = ttk.LabelFrame(code_panel, text="Chèn lệnh nhanh", padding=5)
+        quick_bar = ttk.LabelFrame(self.prog_tab, text="Chèn lệnh nhanh", padding=5)
         quick_bar.pack(fill="x", pady=(6, 0))
         ttk.Button(quick_bar, text="＋ Add checkpoint to program", command=self.add_checkpoint_to_program).pack(side="left", padx=2)
         ttk.Button(quick_bar, text="WAIT 1.0", command=lambda: self.insert_program_command("WAIT 1.0")).pack(side="left", padx=2)
@@ -481,7 +906,7 @@ class RobotDashboard:
         ttk.Button(quick_bar, text="GRIP CLOSE", command=lambda: self.insert_program_command("GRIP CLOSE")).pack(side="left", padx=2)
         ttk.Button(quick_bar, text="MOVE template", command=lambda: self.insert_program_command("MOVE J1=0 J2=0 J3=0 J4=0 J5=90")).pack(side="left", padx=2)
 
-        editor_frame = ttk.Frame(code_panel)
+        editor_frame = ttk.Frame(self.prog_tab)
         editor_frame.pack(fill="both", expand=True, pady=(8, 6))
         self.editor = tk.Text(editor_frame, wrap="none", undo=True, font=("Consolas", 11), height=22)
         yscroll = ttk.Scrollbar(editor_frame, orient="vertical", command=self.editor.yview)
@@ -507,7 +932,7 @@ class RobotDashboard:
         ttk.Checkbutton(controls, text="Lặp chu trình", variable=self.repeat_var).pack(side="left", padx=8)
         ttk.Checkbutton(controls, text="Chỉ mô phỏng – không gửi UART", variable=self.dry_run_var).pack(side="left", padx=8)
 
-        syntax = ttk.LabelFrame(code_panel, text="Cú pháp nhanh", padding=6)
+        syntax = ttk.LabelFrame(self.prog_tab, text="Cú pháp nhanh", padding=6)
         syntax.pack(fill="x", pady=(0, 6))
         ttk.Label(syntax, text="J1 45 (BASE) | J2 -20 | J3 30 | J4 10 | J5 30 | MOVE J1=45 J2=-20 J3=30 J4=10 J5=30 | GRIP OPEN/CLOSE | WAIT 1.0 | STOP",
                   font=("Consolas", 9), wraplength=770).pack(anchor="w")
@@ -695,6 +1120,7 @@ class RobotDashboard:
         self.viewer.set_angles({idx: value})
         self._draw_arm()
         self._draw_heading()
+        self._ik_draw()
 
     def _draw_heading(self) -> None:
         """Draw a top-down compass for the J1 base-yaw setpoint."""
@@ -837,7 +1263,7 @@ class RobotDashboard:
             raise CommandError("Chương trình không có lệnh để chạy.")
         return instructions
 
-    def start_cycle(self) -> None:
+    def start_cycle(self, instructions: Optional[list[Instruction]] = None) -> None:
         if self.emergency_latched:
             messagebox.showwarning("E-stop đang khóa", "Hãy kiểm tra robot và nhấn Reset E-stop trước khi chạy.")
             return
@@ -850,11 +1276,12 @@ class RobotDashboard:
         if not dry and not self.hardware_armed:
             messagebox.showwarning("Servo chưa ARM", "Nhấn ARM SERVO sau khi kiểm tra nguồn, E-stop và vùng làm việc.")
             return
-        try:
-            instructions = self._get_program()
-        except CommandError as exc:
-            messagebox.showerror("Lỗi chương trình", str(exc))
-            return
+        if instructions is None:
+            try:
+                instructions = self._get_program()
+            except CommandError as exc:
+                messagebox.showerror("Lỗi chương trình", str(exc))
+                return
         self.stop_event.clear()
         self.start_btn.configure(state="disabled")
         repeat = self.repeat_var.get()
@@ -888,6 +1315,8 @@ class RobotDashboard:
                         self.events.put(("sim", json.dumps(ins.joints)))
                         completed += 1
                         self.events.put(("log", f"Hoàn tất: {ins.raw}" + (" [SIM]" if dry else " [ESP32 ACK]")))
+                        if dry and self.stop_event.wait(0.1):
+                            break
                 if not repeat or self.stop_event.is_set() or halted_by_stop:
                     break
             detail = "Đã gặp lệnh STOP trong chương trình." if halted_by_stop else ""
@@ -1013,6 +1442,812 @@ class RobotDashboard:
         self.viewer.set_angles(angles)
         self._draw_arm()
         self._draw_heading()
+        self._ik_draw()
+
+    # ====================================================================
+    # IK MODE: jog XYZ, waypoint path with interpolation
+    # ====================================================================
+    def _ik_init_state(self) -> None:
+        self.ik_ui_ready = False
+        self.ik_geom = default_geometry()
+        self.ik = ArmIK(self.ik_geom)
+        self.ik_urdf_path = ""
+        # servo_deg = sign * (q_urdf_deg - offset)   (defaults: servo 0 = middle of each URDF joint range)
+        self.ik_signs = [1.0, 1.0, 1.0, 1.0]
+        self.ik_offs = [0.0, 0.0, 0.0, 0.0]
+        self.ik_sign_vars = [tk.StringVar(value="+1") for _ in range(4)]
+        self.ik_off_vars = [tk.StringVar(value=f"{v:g}") for v in self.ik_offs]
+        self.ik_tool_vars = [tk.StringVar(value="0") for _ in range(3)]      # forward / up / left, mm
+        self.ik_level_var = tk.StringVar(value="0")
+        self.ik_step_var = tk.StringVar(value="5")
+        self.ik_goto_vars = [tk.StringVar(value="0") for _ in range(3)]
+        self.ik_method_var = tk.StringVar(value="Thẳng (Linear)")
+        self.ik_path_step_var = tk.StringVar(value="5")
+        self.ik_closed_var = tk.BooleanVar(value=False)
+        self.ik_tcp_var = tk.StringVar(value="")
+        self.ik_status_var = tk.StringVar(value="")
+        self.ik_path_info_var = tk.StringVar(value="")
+        self.ik_geom_var = tk.StringVar(value="")
+        self.ik_waypoints: list[list[float]] = []     # metres
+        self.ik_path: list[dict] = []
+        self.ik_path_max_jump = 0.0
+        self.ik_sel: Optional[int] = None
+        self.ik_drag: Optional[tuple[str, int]] = None
+        self.ik_pick_z_var = tk.StringVar(value="100")
+        self.ik_j4_trim_var = tk.DoubleVar(value=0.0)   # slider value (pending)
+        self.ik_trim_deg = 0.0                          # applied hand-pitch trim (Revolute_5 / J4)
+        self.ik_3d_var = tk.StringVar(value="3D viewer: chưa tải URDF")
+        self._ik_tree_lock = False
+
+    def _load_ik_config(self) -> None:
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("ik", {}) if CONFIG_PATH.exists() else {}
+            path = cfg.get("urdf", "")
+            if path and Path(path).is_file():
+                self.ik_geom = parse_urdf_geometry(path)
+                self.ik = ArmIK(self.ik_geom)
+                self.ik_urdf_path = path
+            if len(cfg.get("sign", [])) == 4:
+                for var, v in zip(self.ik_sign_vars, cfg["sign"]):
+                    var.set("-1" if float(v) < 0 else "+1")
+            if len(cfg.get("offset_deg", [])) == 4:
+                for var, v in zip(self.ik_off_vars, cfg["offset_deg"]):
+                    var.set(f"{float(v):g}")
+            if len(cfg.get("tool_mm", [])) == 3:
+                for var, v in zip(self.ik_tool_vars, cfg["tool_mm"]):
+                    var.set(f"{float(v):g}")
+            self.ik_level_var.set(f"{float(cfg.get('level_deg', 0.0)):g}")
+            self.ik_step_var.set(f"{float(cfg.get('jog_step_mm', 5.0)):g}")
+            self.ik_path_step_var.set(f"{float(cfg.get('path_step_mm', 5.0)):g}")
+            if cfg.get("method") in ("Thẳng (Linear)", "Spline (Catmull-Rom)"):
+                self.ik_method_var.set(cfg["method"])
+            self.ik_closed_var.set(bool(cfg.get("closed", False)))
+            self.ik_pick_z_var.set(f"{float(cfg.get('pick_z_mm', 100.0)):g}")
+            self.ik_trim_deg = float(cfg.get("hand_trim_deg", 0.0))
+            self.ik_j4_trim_var.set(self.ik_trim_deg)
+        except Exception:
+            pass
+        self._ik_apply_settings(save=False, quiet=True)
+
+    def _ik_config_dict(self) -> dict:
+        return {
+            "sign": self.ik_signs, "offset_deg": self.ik_offs,
+            "tool_mm": [float(v.get() or 0) if self._is_num(v.get()) else 0.0 for v in self.ik_tool_vars],
+            "level_deg": float(self.ik_level_var.get()) if self._is_num(self.ik_level_var.get()) else 0.0,
+            "jog_step_mm": float(self.ik_step_var.get()) if self._is_num(self.ik_step_var.get()) else 5.0,
+            "path_step_mm": float(self.ik_path_step_var.get()) if self._is_num(self.ik_path_step_var.get()) else 5.0,
+            "method": self.ik_method_var.get(), "closed": bool(self.ik_closed_var.get()),
+            "urdf": self.ik_urdf_path,
+            "pick_z_mm": float(self.ik_pick_z_var.get()) if self._is_num(self.ik_pick_z_var.get()) else 100.0,
+            "hand_trim_deg": float(self.ik_trim_deg),
+        }
+
+    @staticmethod
+    def _is_num(text: str) -> bool:
+        try:
+            float(text)
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    # ---------------------------------------------------------------- UI
+    def _on_mode_changed(self, _event=None) -> None:
+        if self.mode_nb.select() == str(self.ik_tab):
+            self._ik_enter()
+
+    def _build_ik_tab(self, tab: ttk.Frame) -> None:
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(1, weight=1)
+        grey = "#667085"
+
+        # ---- jog XYZ (top-left)
+        jog = ttk.LabelFrame(tab, text="JOG XYZ – tay kẹp song song mặt đất", padding=6)
+        jog.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        ttk.Label(jog, textvariable=self.ik_tcp_var, font=("Consolas", 9, "bold")).pack(anchor="w")
+        step_row = ttk.Frame(jog)
+        step_row.pack(fill="x", pady=4)
+        ttk.Label(step_row, text="Bước jog (mm):").pack(side="left")
+        ttk.Combobox(step_row, textvariable=self.ik_step_var, values=("0.5", "1", "2", "5", "10", "20"),
+                     width=5).pack(side="left", padx=4)
+        for axis, name, hint in ((0, "X", "tiến + / lùi −"), (1, "Y", "trái + / phải −"), (2, "Z", "lên + / xuống −")):
+            row = ttk.Frame(jog)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=name, width=2, font=("Segoe UI", 10, "bold")).pack(side="left")
+            ttk.Button(row, text="−", width=4, command=lambda a=axis: self.ik_jog(a, -1)).pack(side="left", padx=2)
+            ttk.Button(row, text="+", width=4, command=lambda a=axis: self.ik_jog(a, +1)).pack(side="left", padx=2)
+            ttk.Label(row, text=hint, foreground=grey).pack(side="left", padx=4)
+        goto = ttk.Frame(jog)
+        goto.pack(fill="x", pady=(6, 0))
+        for i, name in enumerate("XYZ"):
+            ttk.Label(goto, text=name).pack(side="left")
+            ttk.Entry(goto, textvariable=self.ik_goto_vars[i], width=5).pack(side="left", padx=(1, 4))
+        ttk.Button(goto, text="Đi tới", width=6, command=self.ik_goto_fields).pack(side="left")
+        ttk.Label(jog, text="(X Y Z đơn vị mm)", foreground=grey).pack(anchor="w")
+        ttk.Label(jog, textvariable=self.ik_status_var, wraplength=220, foreground="#175cd3").pack(anchor="w", pady=(4, 0))
+        trim = ttk.LabelFrame(jog, text="Revolute_5 (J4) – nghiêng tay kẹp, TCP giữ nguyên", padding=4)
+        trim.pack(fill="x", pady=(6, 0))
+        ttk.Scale(trim, from_=self.min_deg, to=self.max_deg, variable=self.ik_j4_trim_var,
+                  orient="horizontal").pack(fill="x")
+        ttk.Label(trim, textvariable=_FloatLabel(self.ik_j4_trim_var)).pack(anchor="e")
+        ttk.Button(trim, text="Áp dụng J4", command=self.ik_apply_j4_trim).pack(fill="x")
+        pick = ttk.Frame(jog)
+        pick.pack(fill="x", pady=(6, 0))
+        ttk.Label(pick, text="Mặt phẳng pick Z (mm):").pack(side="left")
+        ttk.Entry(pick, textvariable=self.ik_pick_z_var, width=7).pack(side="left", padx=4)
+        ttk.Button(pick, text="Tải URDF + 3D", command=self.ik_load_3d).pack(side="left")
+        ttk.Label(jog, textvariable=self.ik_3d_var, foreground=grey, wraplength=220).pack(anchor="w")
+        ttk.Button(jog, text="⚙ Hiệu chuẩn IK…", command=self.ik_open_config).pack(fill="x", pady=(8, 0))
+
+        # ---- views (top-right)
+        views = ttk.Frame(tab)
+        views.grid(row=0, column=1, sticky="nsew")
+        for col, (title, attr, view) in enumerate((("TRÊN (X↑ Y←)", "ik_top", "top"),
+                                                   ("BÊN (X→ Z↑)", "ik_side", "side"))):
+            frame = ttk.LabelFrame(views, text=title, padding=2)
+            frame.grid(row=0, column=col, sticky="nsew", padx=2)
+            views.columnconfigure(col, weight=1)
+            canvas = tk.Canvas(frame, width=180, height=230, background="#f7f8fa", highlightthickness=0)
+            canvas.pack(fill="both", expand=True)
+            setattr(self, attr, canvas)
+            canvas.bind("<Configure>", lambda _e: self._ik_draw())
+            canvas.bind("<Button-1>", lambda e, v=view: self._ik_canvas_press(v, e))
+            canvas.bind("<B1-Motion>", lambda e, v=view: self._ik_canvas_drag(v, e))
+            canvas.bind("<ButtonRelease-1>", lambda e: self._ik_canvas_release())
+            canvas.bind("<Button-3>", lambda e, v=view: self._ik_canvas_delete(v, e))
+            canvas.bind("<Button-2>", lambda e, v=view: self._ik_canvas_delete(v, e))
+        ttk.Label(views, foreground=grey, wraplength=330,
+                  text="Click vùng trống = thêm điểm (độ cao / độ lệch lấy từ điểm trước) · kéo điểm = di chuyển · "
+                       "click phải = xóa").grid(row=1, column=0, columnspan=2, sticky="w", padx=2)
+
+        # ---- waypoint table + path controls (bottom, full width)
+        bottom = ttk.Frame(tab)
+        bottom.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(6, 0))
+        table = ttk.Frame(bottom)
+        table.pack(fill="both", expand=True)
+        self.ik_tree = ttk.Treeview(table, columns=("n", "x", "y", "z", "st"), show="headings", height=5,
+                                    selectmode="browse")
+        for col, text, width in (("n", "#", 36), ("x", "X (mm)", 80), ("y", "Y (mm)", 80), ("z", "Z (mm)", 80),
+                                 ("st", "IK", 260)):
+            self.ik_tree.heading(col, text=text)
+            self.ik_tree.column(col, width=width, anchor="w" if col == "st" else "center")
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.ik_tree.yview)
+        self.ik_tree.configure(yscrollcommand=scroll.set)
+        self.ik_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="left", fill="y")
+        self.ik_tree.bind("<<TreeviewSelect>>", self._ik_on_tree_select)
+        self.ik_tree.bind("<Double-1>", lambda _e: self.ik_goto_selected())
+
+        bar = ttk.Frame(bottom)
+        bar.pack(fill="x", pady=(4, 0))
+        for text, cmd in (("＋ Hiện tại", self.ik_add_current), ("＋ Từ ô XYZ", self.ik_add_from_fields),
+                          ("✎ Cập nhật", self.ik_update_selected), ("→ Đi tới", self.ik_goto_selected)):
+            ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=1)
+        for text, cmd in (("Xóa hết", self.ik_clear), ("✖ Xóa", self.ik_delete_selected)):
+            ttk.Button(bar, text=text, command=cmd).pack(side="right", padx=1)
+        bar2 = ttk.Frame(bottom)
+        bar2.pack(fill="x", pady=(4, 0))
+        ttk.Label(bar2, text="Nội suy:").pack(side="left")
+        ttk.Combobox(bar2, textvariable=self.ik_method_var, values=("Thẳng (Linear)", "Spline (Catmull-Rom)"),
+                     width=19, state="readonly").pack(side="left", padx=4)
+        ttk.Label(bar2, text="Bước (mm):").pack(side="left")
+        ttk.Spinbox(bar2, from_=0.5, to=50, increment=0.5, width=5, textvariable=self.ik_path_step_var).pack(side="left", padx=4)
+        ttk.Checkbutton(bar2, text="Khép kín", variable=self.ik_closed_var).pack(side="left", padx=4)
+        ttk.Button(bar2, text="Lưu path…", command=self.ik_save_path).pack(side="right", padx=1)
+        ttk.Button(bar2, text="Mở path…", command=self.ik_load_path).pack(side="right", padx=1)
+        bar3 = ttk.Frame(bottom)
+        bar3.pack(fill="x", pady=(4, 0))
+        ttk.Button(bar3, text="▶ CHẠY PATH", command=self.ik_run_path).pack(side="left", padx=(0, 4))
+        ttk.Button(bar3, text="∿ TEST SINE J2–J4", command=self.ik_run_sine_test).pack(side="left", padx=2)
+        ttk.Button(bar3, text="→ Xuất ra chương trình (MOVE)", command=self.ik_export_program).pack(side="left", padx=2)
+        ttk.Button(bar3, text="▼ Xuống", command=lambda: self.ik_move_selected(+1)).pack(side="right", padx=1)
+        ttk.Button(bar3, text="▲ Lên", command=lambda: self.ik_move_selected(-1)).pack(side="right", padx=1)
+        ttk.Label(bottom, textvariable=self.ik_path_info_var, wraplength=560, foreground=grey).pack(anchor="w", pady=(3, 0))
+
+        for var in (self.ik_method_var, self.ik_path_step_var, self.ik_closed_var):
+            var.trace_add("write", lambda *_: self._ik_params_changed())
+        self.ik_ui_ready = True
+        self._ik_update_geom_label()
+
+    def ik_open_config(self) -> None:
+        win = getattr(self, "ik_cfg_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        win = self.ik_cfg_win = tk.Toplevel(self.root)
+        win.title("Hình học & hiệu chuẩn IK")
+        win.transient(self.root)
+        win.resizable(False, False)
+        cfg = ttk.Frame(win, padding=12)
+        cfg.pack()
+        bold, grey = ("Segoe UI", 9, "bold"), "#667085"
+        row = ttk.Frame(cfg)
+        row.pack(fill="x")
+        ttk.Label(row, text="Điểm công cụ (mm) – trước / lên / trái so với cổ tay J4:").pack(side="left")
+        row = ttk.Frame(cfg)
+        row.pack(fill="x", pady=(2, 4))
+        for var in self.ik_tool_vars:
+            ttk.Spinbox(row, from_=-300, to=300, increment=1, width=7, textvariable=var).pack(side="left", padx=(0, 4))
+        row = ttk.Frame(cfg)
+        row.pack(fill="x", pady=3)
+        ttk.Label(row, text="Hand pitch offset (°) – góc tay kẹp được coi là song song mặt đất:").pack(side="left")
+        ttk.Spinbox(row, from_=-90, to=90, increment=1, width=6, textvariable=self.ik_level_var).pack(side="left", padx=4)
+        grid = ttk.Frame(cfg)
+        grid.pack(fill="x", pady=(8, 0))
+        for col, text in enumerate(("Servo", "Dấu", "Offset (°)")):
+            ttk.Label(grid, text=text, font=bold).grid(row=0, column=col, padx=6, sticky="w")
+        for i, label in enumerate(IK_JOINT_LABELS):
+            ttk.Label(grid, text=label).grid(row=i + 1, column=0, padx=6, sticky="w")
+            ttk.Combobox(grid, textvariable=self.ik_sign_vars[i], values=("+1", "-1"), width=4,
+                         state="readonly").grid(row=i + 1, column=1, padx=6, pady=1)
+            ttk.Spinbox(grid, from_=-360, to=360, increment=1, width=8,
+                        textvariable=self.ik_off_vars[i]).grid(row=i + 1, column=2, padx=6, pady=1)
+        ttk.Label(cfg, wraplength=420, foreground=grey, justify="left",
+                  text="servo = dấu × (góc URDF − offset).\nMặc định: servo 0 = 0° URDF (bảng trên áp cho bản "
+                       "rad_v1.urdf mới). Hãy kiểm tra dấu/offset ở chế độ mô phỏng, rồi với robot thật "
+                       "(bước nhỏ, vùng làm việc trống) trước khi chạy path.").pack(anchor="w", pady=(8, 0))
+        ttk.Label(cfg, textvariable=self.ik_geom_var, wraplength=420, foreground=grey).pack(anchor="w", pady=(4, 0))
+        btns = ttk.Frame(cfg)
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Áp dụng", command=self._ik_apply_settings).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Tải URDF…", command=self.ik_load_urdf).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Đóng", command=win.destroy).pack(side="right")
+
+    # ------------------------------------------------------- settings / mapping
+    def _ik_update_geom_label(self) -> None:
+        g = self.ik_geom
+        src = Path(self.ik_urdf_path).name if self.ik_urdf_path else "rad_v1 (có sẵn)"
+        self.ik_geom_var.set(f"Hình học: {src} | tay trên {math.hypot(*g.l1) * 1000:.1f} mm, "
+                             f"tay dưới {math.hypot(*g.l2) * 1000:.1f} mm")
+
+    def _ik_apply_settings(self, save: bool = True, quiet: bool = False) -> bool:
+        try:
+            signs = [-1.0 if v.get().strip().startswith("-") else 1.0 for v in self.ik_sign_vars]
+            offs = [float(v.get()) for v in self.ik_off_vars]
+            tool = [float(v.get()) / 1000.0 for v in self.ik_tool_vars]
+            level = float(self.ik_level_var.get())
+        except ValueError:
+            if not quiet:
+                messagebox.showerror("IK", "Offset, tool và hand pitch phải là số.")
+            return False
+        self.ik_signs, self.ik_offs = signs, offs
+        self.ik.set_tool(*tool)
+        self.ik.level = math.radians(level)
+        self.ik.trim = math.radians(self.ik_trim_deg)
+        self._ik_update_limits()
+        if save:
+            try:
+                self._save_config()
+            except Exception:
+                pass
+        if self.ik_ui_ready:
+            self._ik_update_geom_label()
+            self._ik_recompute_path()
+            self._ik_tree_refresh()
+            self._ik_draw()
+            self._log("Đã áp dụng cấu hình IK.")
+        return True
+
+    def _ik_update_limits(self) -> None:
+        """IK joint limits = URDF limits intersected with the servo range mapped into URDF angles."""
+        for i in range(4):
+            a = math.radians(self.ik_signs[i] * self.min_deg + self.ik_offs[i])
+            b = math.radians(self.ik_signs[i] * self.max_deg + self.ik_offs[i])
+            lo, hi = self.ik_geom.limits[i]
+            self.ik.limits[i] = (max(lo, min(a, b)), min(hi, max(a, b)))
+
+    def _ik_servo_to_q(self, servo) -> list:
+        return [math.radians(self.ik_signs[i] * servo[i] + self.ik_offs[i]) for i in range(4)]
+
+    def _ik_q_to_servo(self, q) -> list:
+        out = []
+        for i in range(4):
+            v = self.ik_signs[i] * (math.degrees(q[i]) - self.ik_offs[i])
+            out.append(max(self.min_deg, min(self.max_deg, v)))
+        return out
+
+    def _ik_current_servo(self) -> list:
+        return [float(self.joint_values.get(i, 0.0)) for i in (1, 2, 3, 4)]
+
+    def _ik_current_q(self) -> list:
+        return self._ik_servo_to_q(self._ik_current_servo())
+
+    def _ik_tcp(self) -> tuple:
+        return self.ik.tool_point(self._ik_current_q())
+
+    def ik_load_urdf(self) -> None:
+        path = filedialog.askopenfilename(title="Chọn URDF để lấy hình học IK",
+                                          filetypes=[("URDF", "*.urdf"), ("Tất cả", "*.*")])
+        if not path:
+            return
+        try:
+            geom = parse_urdf_geometry(path)
+        except Exception as exc:
+            messagebox.showerror("URDF", str(exc))
+            return
+        self.ik_geom, self.ik_urdf_path = geom, path
+        tool = [float(v.get()) / 1000.0 if self._is_num(v.get()) else 0.0 for v in self.ik_tool_vars]
+        self.ik = ArmIK(geom)
+        self.ik.set_tool(*tool)
+        self._ik_apply_settings()
+        self._log(f"Đã lấy hình học IK từ URDF: {path}")
+
+    def ik_load_3d(self) -> None:
+        path = filedialog.askopenfilename(title="Chọn URDF (STL được nạp theo đường dẫn trong URDF)",
+                                          filetypes=[("URDF", "*.urdf"), ("Tất cả", "*.*")])
+        if not path:
+            return
+        try:
+            geom = parse_urdf_geometry(path)
+            names = self.viewer.load(path, self.joint_count)
+        except Exception as exc:
+            self.viewer.close()
+            messagebox.showerror("3D URDF/STL", str(exc))
+            return
+        self.ik_geom, self.ik_urdf_path = geom, str(Path(path).resolve())
+        self.ik = ArmIK(geom)
+        tool = [float(v.get()) / 1000.0 if self._is_num(v.get()) else 0.0 for v in self.ik_tool_vars]
+        self.ik.set_tool(*tool)
+        self._ik_apply_settings(save=True)
+        self.viewer.set_angles(self.joint_values)
+        self.viewer.set_trajectory([s["p"] for s in self.ik_path if s["ok"]])
+        self.ik_3d_var.set("3D: " + Path(path).name + " | " + ", ".join(names[:4]) +
+                           " | click trong cửa sổ 3D để thêm điểm")
+        self._log(f"Đã mở mô hình 3D URDF/STL: {path}")
+
+    def _ik_add_3d_point(self, point) -> None:
+        self.ik_waypoints.append(list(point))
+        self.ik_sel = len(self.ik_waypoints) - 1
+        self._ik_waypoints_changed()
+        self._ik_fill_goto(point)
+        self.ik_status_var.set(f"Đã thêm điểm 3D: {point[0] * 1000:.1f}, {point[1] * 1000:.1f}, {point[2] * 1000:.1f} mm")
+
+    def ik_apply_j4_trim(self) -> None:
+        new_trim = float(self.ik_j4_trim_var.get())
+        tcp = self._ik_tcp()                      # TCP before the change: it must stay where it is
+        old_trim = self.ik_trim_deg
+        self.ik_trim_deg = new_trim
+        self.ik.trim = math.radians(new_trim)
+        q, msg = self.ik.solve(tcp, self._ik_current_q())
+        if q is None:
+            self.ik_trim_deg = old_trim
+            self.ik.trim = math.radians(old_trim)
+            self.ik_status_var.set(f"✗ Hand pitch {new_trim:+.1f}°: {msg}.")
+            return
+        self._ik_send(self._ik_q_to_servo(q))
+        self.ik_status_var.set(f"✓ Revolute_5 (J4): hand pitch {new_trim:+.1f}° so với mặt đất; TCP giữ nguyên.")
+
+        self._ik_fill_goto(self._ik_tcp())
+        self._ik_recompute_path()
+        self._ik_tree_refresh()
+        self._ik_draw()
+
+    def _ik_fill_goto(self, p) -> None:
+        for var, v in zip(self.ik_goto_vars, p):
+            var.set(f"{v * 1000:.1f}")
+
+    def ik_jog(self, axis: int, direction: int) -> None:
+        if not self._is_num(self.ik_step_var.get()) or float(self.ik_step_var.get()) <= 0:
+            self.ik_status_var.set("Bước jog phải là số dương (mm).")
+            return
+        target = list(self._ik_tcp())
+        target[axis] += direction * float(self.ik_step_var.get()) / 1000.0
+        self._ik_goto(target)
+
+    def ik_goto_fields(self) -> None:
+        if not all(self._is_num(v.get()) for v in self.ik_goto_vars):
+            self.ik_status_var.set("X, Y, Z phải là số (mm).")
+            return
+        self._ik_goto([float(v.get()) / 1000.0 for v in self.ik_goto_vars])
+
+    def _ik_goto(self, target) -> bool:
+        current = self._ik_current_servo()
+        q, msg = self.ik.solve(target, self._ik_servo_to_q(current))
+        if q is None:
+            self.ik_status_var.set(f"✗ {msg}  →  giữ nguyên vị trí.")
+            self._log(f"IK: không tới được ({target[0] * 1000:.1f}, {target[1] * 1000:.1f}, "
+                      f"{target[2] * 1000:.1f}) mm – {msg}")
+            return False
+        servo = self._ik_q_to_servo(q)
+        jump = max(abs(a - b) for a, b in zip(servo, current))
+        if jump > IK_JUMP_CONFIRM_DEG and not messagebox.askokcancel(
+                "IK", f"Lệnh này làm một khớp xoay tới {jump:.0f}° (ví dụ khi đưa tay kẹp về song song mặt đất).\n"
+                      "Tiếp tục?"):
+            self.ik_status_var.set("Đã hủy.")
+            return False
+        self.ik_status_var.set("✓ OK")
+        self._ik_fill_goto(target)
+        return self._ik_send(servo)
+
+    @staticmethod
+    def _ik_move_command(servo) -> str:
+        return "MOVE " + " ".join(f"J{i + 1}={round(v, 1) + 0.0:.1f}" for i, v in enumerate(servo))
+
+    def _ik_send(self, servo) -> bool:
+        if self.emergency_latched:
+            self._log("Không thể jog IK: đang khóa E-stop.")
+            return False
+        if self.cycle_thread and self.cycle_thread.is_alive():
+            self._log("Không thể jog IK khi chu trình đang chạy; nhấn STOP trước.")
+            return False
+        command = self._ik_move_command(servo)
+        self._apply_angle_update({i + 1: round(v, 1) + 0.0 for i, v in enumerate(servo)})
+        if self.dry_run_var.get():
+            self._log(f"[SIM] {command}")
+        elif not self.serial_link.connected:
+            self._log("Chưa kết nối UART; bật 'Chỉ mô phỏng' để thử không có phần cứng.")
+        elif not self.hardware_armed:
+            self._log("Servo đang DISARMED. Nhấn ARM SERVO sau khi kiểm tra vùng làm việc.")
+        else:
+            try:
+                self.serial_link.send(command)
+            except Exception as exc:
+                self._log(f"Lỗi gửi lệnh: {exc}")
+        return True
+
+    # --------------------------------------------------------------- waypoints
+    def _ik_fields_point(self) -> Optional[list]:
+        if not all(self._is_num(v.get()) for v in self.ik_goto_vars):
+            self.ik_status_var.set("X, Y, Z phải là số (mm).")
+            return None
+        return [float(v.get()) / 1000.0 for v in self.ik_goto_vars]
+
+    def ik_add_current(self) -> None:
+        self.ik_waypoints.append(list(self._ik_tcp()))
+        self.ik_sel = len(self.ik_waypoints) - 1
+        self._ik_waypoints_changed()
+
+    def ik_add_from_fields(self) -> None:
+        p = self._ik_fields_point()
+        if p is not None:
+            self.ik_waypoints.append(p)
+            self.ik_sel = len(self.ik_waypoints) - 1
+            self._ik_waypoints_changed()
+
+    def ik_update_selected(self) -> None:
+        p = self._ik_fields_point()
+        if p is None or self.ik_sel is None:
+            return
+        self.ik_waypoints[self.ik_sel] = p
+        self._ik_waypoints_changed()
+
+    def ik_goto_selected(self) -> None:
+        if self.ik_sel is not None and 0 <= self.ik_sel < len(self.ik_waypoints):
+            self._ik_goto(list(self.ik_waypoints[self.ik_sel]))
+
+    def ik_move_selected(self, delta: int) -> None:
+        i = self.ik_sel
+        if i is None or not 0 <= i + delta < len(self.ik_waypoints):
+            return
+        self.ik_waypoints[i], self.ik_waypoints[i + delta] = self.ik_waypoints[i + delta], self.ik_waypoints[i]
+        self.ik_sel = i + delta
+        self._ik_waypoints_changed()
+
+    def ik_delete_selected(self) -> None:
+        if self.ik_sel is None or not 0 <= self.ik_sel < len(self.ik_waypoints):
+            return
+        del self.ik_waypoints[self.ik_sel]
+        self.ik_sel = min(self.ik_sel, len(self.ik_waypoints) - 1) if self.ik_waypoints else None
+        self._ik_waypoints_changed()
+
+    def ik_clear(self) -> None:
+        if self.ik_waypoints and messagebox.askokcancel("Path", "Xóa toàn bộ điểm của path?"):
+            self.ik_waypoints.clear()
+            self.ik_sel = None
+            self._ik_waypoints_changed()
+
+    def _ik_waypoints_changed(self) -> None:
+        self._ik_recompute_path()
+        self._ik_tree_refresh()
+        self._ik_draw()
+        self.viewer.set_trajectory([s["p"] for s in self.ik_path if s["ok"]])
+
+    def _ik_on_tree_select(self, _event=None) -> None:
+        if self._ik_tree_lock:
+            return
+        sel = self.ik_tree.selection()
+        if sel:
+            self.ik_sel = int(sel[0])
+            self._ik_fill_goto(self.ik_waypoints[self.ik_sel])
+            self._ik_draw()
+
+    def _ik_wp_status(self) -> dict:
+        status: dict[int, str] = {}
+        for s in self.ik_path:
+            wp = s["wp"]
+            if wp is None:
+                continue
+            if not s["ok"]:
+                status[wp] = "✗ " + s["msg"]
+            else:
+                status.setdefault(wp, "✓")
+        return status
+
+    def _ik_tree_refresh(self) -> None:
+        if not self.ik_ui_ready:
+            return
+        self._ik_tree_lock = True
+        try:
+            tree = self.ik_tree
+            tree.delete(*tree.get_children())
+            status = self._ik_wp_status()
+            for i, p in enumerate(self.ik_waypoints):
+                tree.insert("", "end", iid=str(i), values=(i + 1, f"{p[0] * 1000:.1f}", f"{p[1] * 1000:.1f}",
+                                                            f"{p[2] * 1000:.1f}", status.get(i, "–")))
+            if self.ik_sel is not None and 0 <= self.ik_sel < len(self.ik_waypoints):
+                tree.selection_set(str(self.ik_sel))
+                tree.see(str(self.ik_sel))
+        finally:
+            self._ik_tree_lock = False
+
+    # ---------------------------------------------------------- path building
+    def _ik_params_changed(self) -> None:
+        if self.ik_ui_ready:
+            self._ik_recompute_path()
+            self._ik_tree_refresh()
+            self._ik_draw()
+            self.viewer.set_trajectory([s["p"] for s in self.ik_path if s["ok"]])
+
+    def _ik_recompute_path(self) -> None:
+        self.ik_path, self.ik_path_max_jump = [], 0.0
+        if len(self.ik_waypoints) < 2:
+            self.ik_path_info_var.set("Cần ít nhất 2 điểm để tạo path." if self.ik_ui_ready else "")
+            return
+        step = float(self.ik_path_step_var.get()) / 1000.0 if self._is_num(self.ik_path_step_var.get()) else 0.005
+        step = max(step, 0.0005)
+        try:
+            samples = sample_path(self.ik_waypoints, self.ik_method_var.get().startswith("Spline"), step,
+                                  bool(self.ik_closed_var.get()) and len(self.ik_waypoints) > 2)
+        except ValueError as exc:
+            self.ik_path_info_var.set(str(exc))
+            return
+        q_ref = self._ik_current_q()
+        last_servo = None
+        for p, wp in samples:
+            q, msg = self.ik.solve(p, q_ref)
+            if q is None:
+                self.ik_path.append({"p": p, "wp": wp, "ok": False, "q": None, "msg": msg})
+                continue
+            q_ref = q
+            servo = self._ik_q_to_servo(q)
+            if last_servo is not None:
+                self.ik_path_max_jump = max(self.ik_path_max_jump, max(abs(a - b) for a, b in zip(servo, last_servo)))
+            last_servo = servo
+            self.ik_path.append({"p": p, "wp": wp, "ok": True, "q": q, "msg": "ok"})
+        length = sum(math.dist(a["p"], b["p"]) for a, b in zip(self.ik_path, self.ik_path[1:])) * 1000
+        bad = [i for i, s in enumerate(self.ik_path) if not s["ok"]]
+        text = f"{len(self.ik_path)} mẫu | dài ≈ {length:.0f} mm"
+        if bad:
+            first = self.ik_path[bad[0]]
+            text += (f" | ✗ {len(bad)} mẫu không giải được (đầu tiên #{bad[0] + 1}: {first['msg']}) "
+                     "– không thể chạy path")
+        else:
+            text += " | ✓ toàn bộ path giải được"
+            if self.ik_path_max_jump > IK_PATH_JUMP_WARN_DEG:
+                text += f" | ⚠ khớp nhảy tới {self.ik_path_max_jump:.0f}°/mẫu (có thể đổi nhánh IK)"
+        self.ik_path_info_var.set(text)
+
+    def _ik_path_instructions(self) -> list[Instruction]:
+        out: list[Instruction] = []
+        last = None
+        for s in self.ik_path:
+            vals = [round(v, 1) + 0.0 for v in self._ik_q_to_servo(s["q"])]
+            if vals == last:
+                continue
+            last = vals
+            out.append(Instruction("move", self._ik_move_command(vals), {i + 1: v for i, v in enumerate(vals)}))
+        return out
+
+    def _ik_check_path(self) -> Optional[list[Instruction]]:
+        if len(self.ik_waypoints) < 2:
+            messagebox.showinfo("Path", "Cần ít nhất 2 điểm.")
+            return None
+        self._ik_recompute_path()
+        bad = [s for s in self.ik_path if not s["ok"]]
+        if bad:
+            p = bad[0]["p"]
+            messagebox.showerror("Path", f"Path có {len(bad)} mẫu không giải được.\nĐầu tiên tại "
+                                         f"({p[0] * 1000:.1f}, {p[1] * 1000:.1f}, {p[2] * 1000:.1f}) mm: {bad[0]['msg']}.\n"
+                                         "Hãy chỉnh lại các điểm (vùng đỏ trên hình).")
+            return None
+        return self._ik_path_instructions()
+
+    def ik_run_path(self) -> None:
+        instructions = self._ik_check_path()
+        if not instructions:
+            return
+        current = self._ik_current_servo()
+        first = instructions[0].joints or {}
+        jump = max(abs(first[i + 1] - current[i]) for i in range(4))
+        if jump > IK_JUMP_CONFIRM_DEG and not messagebox.askokcancel(
+                "Path", f"Điểm đầu của path cách vị trí hiện tại tới {jump:.0f}° ở một khớp.\nTiếp tục?"):
+            return
+        if self.ik_path_max_jump > IK_PATH_JUMP_WARN_DEG and not messagebox.askokcancel(
+                "Path", f"Có bước khớp nhảy {self.ik_path_max_jump:.0f}° giữa hai mẫu (có thể đổi nhánh IK).\nTiếp tục?"):
+            return
+        self.start_cycle(instructions)
+
+    def ik_run_sine_test(self) -> None:
+        if self.emergency_latched:
+            messagebox.showwarning("Sine test", "Hãy reset E-stop trước khi chạy.")
+            return
+        centers = [float(self.joint_values.get(axis, 0.0)) for axis in (2, 3, 4)]
+        try:
+            instructions = sine_wave_instructions(centers, (20.0, 20.0, 20.0))
+        except ValueError as exc:
+            messagebox.showerror("Sine test", str(exc))
+            return
+        if messagebox.askokcancel(
+                "Sine test J2–J4",
+                "Robot sẽ chạy 2 chu kỳ sine đồng thời trên J2, J3 và J4 với biên độ ±20° "
+                "(48 mẫu). Kiểm tra vùng làm việc trước khi tiếp tục."):
+            self.start_cycle(instructions)
+
+    def ik_export_program(self) -> None:
+        instructions = self._ik_check_path()
+        if not instructions:
+            return
+        method = self.ik_method_var.get()
+        header = (f"# IK PATH – {len(self.ik_waypoints)} điểm, {method}, bước {self.ik_path_step_var.get()} mm, "
+                  f"{len(instructions)} lệnh")
+        self.insert_program_command(header + "\n" + "\n".join(i.raw for i in instructions))
+        self.mode_nb.select(self.prog_tab)
+
+    def ik_save_path(self) -> None:
+        path = filedialog.asksaveasfilename(title="Lưu path", defaultextension=".json",
+                                            filetypes=[("Path JSON", "*.json")])
+        if not path:
+            return
+        data = {"waypoints_mm": [[round(v * 1000, 2) for v in p] for p in self.ik_waypoints],
+                "method": self.ik_method_var.get(), "step_mm": self.ik_path_step_var.get(),
+                "closed": bool(self.ik_closed_var.get())}
+        try:
+            Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            self._log(f"Đã lưu path: {path}")
+        except Exception as exc:
+            messagebox.showerror("Lưu path", str(exc))
+
+    def ik_load_path(self) -> None:
+        path = filedialog.askopenfilename(title="Mở path", filetypes=[("Path JSON", "*.json"), ("Tất cả", "*.*")])
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            pts = [[float(v) / 1000.0 for v in p[:3]] for p in data["waypoints_mm"]]
+            if any(len(p) != 3 for p in pts):
+                raise ValueError("Mỗi điểm cần 3 giá trị X, Y, Z (mm).")
+        except Exception as exc:
+            messagebox.showerror("Mở path", str(exc))
+            return
+        self.ik_ui_ready = False
+        if data.get("method") in ("Thẳng (Linear)", "Spline (Catmull-Rom)"):
+            self.ik_method_var.set(data["method"])
+        if self._is_num(str(data.get("step_mm", ""))):
+            self.ik_path_step_var.set(str(data["step_mm"]))
+        self.ik_closed_var.set(bool(data.get("closed", False)))
+        self.ik_ui_ready = True
+        self.ik_waypoints, self.ik_sel = pts, (0 if pts else None)
+        self._ik_waypoints_changed()
+        self._log(f"Đã mở path: {path} ({len(pts)} điểm)")
+
+    # ----------------------------------------------------------------- canvas
+    def _ik_xform(self, view: str, canvas: tk.Canvas):
+        w, h = max(canvas.winfo_width(), 120), max(canvas.winfo_height(), 120)
+        s = min(w, h) / (2.0 * self.ik.reach() * 1.15)
+        if view == "top":
+            return (lambda p: (w / 2 - p[1] * s, h / 2 - p[0] * s),
+                    lambda px, py: ((h / 2 - py) / s, (w / 2 - px) / s), s, w, h)
+        return (lambda p: (w / 2 + p[0] * s, h / 2 - p[2] * s),
+                lambda px, py: ((px - w / 2) / s, (h / 2 - py) / s), s, w, h)
+
+    def _ik_canvas(self, view: str) -> tk.Canvas:
+        return self.ik_top if view == "top" else self.ik_side
+
+    def _ik_hit(self, view: str, ex: float, ey: float) -> Optional[int]:
+        to = self._ik_xform(view, self._ik_canvas(view))[0]
+        best, best_d = None, 10.0
+        for i, p in enumerate(self.ik_waypoints):
+            px, py = to(p)
+            d = math.hypot(px - ex, py - ey)
+            if d <= best_d:
+                best, best_d = i, d
+        return best
+
+    def _ik_set_from_view(self, view: str, p: list, event) -> None:
+        a, b = self._ik_xform(view, self._ik_canvas(view))[1](event.x, event.y)
+        if view == "top":
+            p[0], p[1] = a, b
+        else:
+            p[0], p[2] = a, b
+
+    def _ik_canvas_press(self, view: str, event) -> None:
+        idx = self._ik_hit(view, event.x, event.y)
+        if idx is None:
+            base = list(self.ik_waypoints[-1]) if self.ik_waypoints else list(self._ik_tcp())
+            self._ik_set_from_view(view, base, event)
+            self.ik_waypoints.append(base)
+            idx = len(self.ik_waypoints) - 1
+            self.ik_sel = idx
+            self.ik_drag = (view, idx)
+            self._ik_waypoints_changed()
+            return
+        self.ik_sel = idx
+        self.ik_drag = (view, idx)
+        self._ik_tree_refresh()
+        self._ik_fill_goto(self.ik_waypoints[idx])
+        self._ik_draw()
+
+    def _ik_canvas_drag(self, view: str, event) -> None:
+        if not self.ik_drag or self.ik_drag[0] != view:
+            return
+        idx = self.ik_drag[1]
+        if not 0 <= idx < len(self.ik_waypoints):
+            return
+        self._ik_set_from_view(view, self.ik_waypoints[idx], event)
+        self._ik_recompute_path()
+        self._ik_fill_goto(self.ik_waypoints[idx])
+        self._ik_draw()
+
+    def _ik_canvas_release(self) -> None:
+        if self.ik_drag:
+            self.ik_drag = None
+            self._ik_tree_refresh()
+
+    def _ik_canvas_delete(self, view: str, event) -> None:
+        idx = self._ik_hit(view, event.x, event.y)
+        if idx is not None:
+            self.ik_sel = idx
+            self.ik_delete_selected()
+
+    def _ik_draw(self) -> None:
+        if not self.ik_ui_ready:
+            return
+        q = self._ik_current_q()
+        arm = self.ik.fk(q)
+        tcp = arm[-1]
+        self.ik_tcp_var.set(f"TCP  X {tcp[0] * 1000:+7.1f}  Y {tcp[1] * 1000:+7.1f}  Z {tcp[2] * 1000:+7.1f} mm\n"
+                            f"Hand pitch {math.degrees(self.ik.hand_pitch(q) - self.ik.level):+6.1f}° (0 = song song mặt đất)")
+        for view in ("top", "side"):
+            canvas = self._ik_canvas(view)
+            if canvas.winfo_ismapped():
+                self._ik_draw_view(view, canvas, arm)
+
+    def _ik_draw_view(self, view: str, c: tk.Canvas, arm) -> None:
+        to, _inv, s, w, h = self._ik_xform(view, c)
+        c.delete("all")
+        # grid every 50 mm, axes through the J1 axis
+        reach = self.ik.reach() * 1.15
+        k = int(reach / 0.05) + 1
+        for i in range(-k, k + 1):
+            v = i * 0.05
+            col = "#98a2b3" if i == 0 else "#e4e7ec"
+            if view == "top":
+                x, y = to((0, v, 0))[0], to((v, 0, 0))[1]       # line at Y = v, line at X = v
+            else:
+                x, y = to((v, 0, 0))[0], to((0, 0, v))[1]       # line at X = v, line at Z = v
+            c.create_line(x, 0, x, h, fill=col)
+            c.create_line(0, y, w, y, fill=col)
+        c.create_text(6, 4, anchor="nw", fill="#667085", font=("Segoe UI", 8),
+                      text="lưới 50 mm  |  chấm đỏ = TCP" + ("" if view == "top" else "  |  gốc = origin URDF (base_link)"))
+        # path: green = solvable, red = not reachable / joint limit
+        for a, b in zip(self.ik_path, self.ik_path[1:]):
+            ok = a["ok"] and b["ok"]
+            (x1, y1), (x2, y2) = to(a["p"]), to(b["p"])
+            c.create_line(x1, y1, x2, y2, fill="#12b76a" if ok else "#f04438", width=2)
+        # arm
+        pts = [to(p) for p in arm]
+        for a, b in zip(pts, pts[1:]):
+            c.create_line(a[0], a[1], b[0], b[1], fill="#1570ef", width=4, capstyle=tk.ROUND)
+        for p in pts[:-1]:
+            c.create_oval(p[0] - 4, p[1] - 4, p[0] + 4, p[1] + 4, fill="#344054", outline="")
+        tx, ty = pts[-1]
+        c.create_oval(tx - 5, ty - 5, tx + 5, ty + 5, fill="#f04438", outline="#101828")
+        # waypoints
+        for i, p in enumerate(self.ik_waypoints):
+            x, y = to(p)
+            sel = i == self.ik_sel
+            c.create_oval(x - 7, y - 7, x + 7, y + 7, fill="#f79009" if sel else "#ffffff",
+                          outline="#175cd3", width=2)
+            c.create_text(x, y, text=str(i + 1), font=("Segoe UI", 8, "bold"), fill="#101828")
 
     def _poll_events(self) -> None:
         try:
@@ -1077,6 +2312,8 @@ class RobotDashboard:
                     messagebox.showwarning("ARM servo thất bại", payload)
         except queue.Empty:
             pass
+        self.viewer.set_trajectory([s["p"] for s in self.ik_path if s["ok"]])
+        self.viewer.poll_pick(float(self.ik_pick_z_var.get()) / 1000.0 if self._is_num(self.ik_pick_z_var.get()) else 0.1)
         if self.cycle_thread and not self.cycle_thread.is_alive():
             self.start_btn.configure(state="normal")
         self.root.after(80, self._poll_events)
