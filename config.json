@@ -54,7 +54,7 @@
     "path_step_mm": 20.0,
     "method": "Spline (Catmull-Rom)",
     "closed": true,
-    "urdf": "C:\\Users\\doquolo\\Documents\\code\\rad_esp32\\urdf_radv1\\rad_v1\\urdf\\rad_v1.urdf",
+    "urdf": "",
     "pick_z_mm": 100.0,
     "hand_trim_deg": 0.0
   }
