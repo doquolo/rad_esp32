@@ -1,3 +1,2 @@
 pyserial>=3.5
-# Optional only when loading an actual URDF model:
-# pybullet>=3.2.6
+pybullet>=3.2.6
