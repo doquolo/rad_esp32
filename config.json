@@ -28,7 +28,34 @@
   "gripper_min_deg": 0.0,
   "gripper_max_deg": 180.0,
   "gripper_open_deg": 180.0,
-  "gripper_close_deg": 13.0,
+  "gripper_close_deg": 17.0,
   "baud": 115200,
-  "protocol": "ASCII_UART_LF"
+  "protocol": "ASCII_UART_LF",
+  "ik": {
+    "sign": [
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "offset_deg": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "tool_mm": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "level_deg": 0.0,
+    "jog_step_mm": 10.0,
+    "path_step_mm": 20.0,
+    "method": "Spline (Catmull-Rom)",
+    "closed": true,
+    "urdf": "C:\\Users\\doquolo\\Documents\\code\\rad_esp32\\urdf_radv1\\rad_v1\\urdf\\rad_v1.urdf",
+    "pick_z_mm": 100.0,
+    "hand_trim_deg": 0.0
+  }
 }
