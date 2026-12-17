@@ -9,14 +9,24 @@ Joint commands use logical degrees centered at zero:
 J1 30
 J5 135
 MOVE J1=30 J2=-20 J3=0 J4=45 J5=135
+MOVE J1=30 J2=-20 SPEED=150
 ```
 
-J1–J3 accept -90 to +90 degrees, J4 accepts -80 to +80 degrees, and gripper
+J1–J4 accept -90 to +90 degrees, and gripper
 J5 uses the standard 0–180 degree range (0 closed, 180 open). `MOVE` may
-specify any subset of joints. An optional request ID (`@42 MOVE J1=30 J5=135`)
-is included in the reply; motion commands are acknowledged after the target
-is reached. J5 changes directly to its commanded position without the gradual
-acceleration used for J1–J4.
+specify any subset of joints. Optional `SPEED=n` applies a feedrate override to
+the J1–J4 motion ramp (10–200%); 100% is five times the original default speed
+and acceleration. Omitting it preserves the original default ramp. J5 changes
+directly to its commanded position and is unaffected by the override. An
+optional request ID (`@42 MOVE J1=30 J5=135`) is included in the reply; motion
+commands are acknowledged after the target is reached. Increase the override
+gradually and verify that the servos can follow the commanded motion under the
+actual load.
+
+After a fresh `ARM`, the first J1–J4 motion command is capped at 20% override.
+Attaching PWM itself immediately applies the last firmware setpoint; because
+there is no physical position feedback, make sure the arm is clear and near
+that stored pose before arming.
 
 Other commands:
 
@@ -34,3 +44,8 @@ The gripper button on GPIO 32 still toggles J5 between open and closed.
 `ESTOP` is a software latch that stops motion and detaches servo PWM; it does
 not cut servo power and is not safety-rated. Use an independent, properly rated
 hardware emergency-stop circuit to remove servo power.
+
+Servo direction can be inverted independently for each joint by setting the
+corresponding entry in `SERVO_DIRECTION_INVERTED` in `src/config.hpp` to
+`true`. This changes the physical output direction without changing command
+angles or reported positions.
