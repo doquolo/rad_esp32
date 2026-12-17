@@ -1,8 +1,12 @@
+import math
 import threading
 import unittest
 
+from invkin import IK_PATH_APPROACH_MAX_JOINT_STEP_DEG, IK_PATH_APPROACH_SPEED_PERCENT
+from common import MAX_MOTION_SPEED_PERCENT
 from robot_dashboard import (
     CommandError,
+    RobotDashboard,
     SerialLink,
     heading_cardinal,
     parse_instruction,
@@ -62,6 +66,52 @@ class ParserTests(unittest.TestCase):
     def test_multi_axis_move_maps_all_five_servos(self):
         command = self.parse("MOVE J1=30 J2=-20 J3=45 J4=10 J5=35")
         self.assertEqual(command.joints, {1: 30.0, 2: -20.0, 3: 45.0, 4: 10.0, 5: 35.0})
+
+    def test_move_speed_is_parsed_and_preserved(self):
+        command = self.parse("MOVE J1=30 J2=-20 SPEED=150")
+        self.assertEqual(command.joints, {1: 30.0, 2: -20.0})
+        self.assertEqual(command.speed_percent, 150)
+        self.assertEqual(command.raw, "MOVE J1=30 J2=-20 SPEED=150")
+
+    def test_move_speed_can_precede_joint_targets(self):
+        command = self.parse("MOVE SPEED=120, J1=30")
+        self.assertEqual(command.joints, {1: 30.0})
+        self.assertEqual(command.speed_percent, 120)
+
+    def test_ik_move_command_includes_feedrate_override(self):
+        raw = RobotDashboard._ik_move_command([1, -2, 3, 4], 100)
+        self.assertEqual(raw, "MOVE J1=1.0 J2=-2.0 J3=3.0 J4=4.0 SPEED=100")
+        self.assertEqual(self.parse(raw).speed_percent, 100)
+
+    def test_ik_path_approach_is_slow_and_subdivided(self):
+        instructions = RobotDashboard._ik_approach_instructions(
+            [0.0, 0.0, 0.0, 0.0], [35.0, -7.0, 0.0, 0.0], 100
+        )
+        self.assertEqual(
+            len(instructions), math.ceil(35 / IK_PATH_APPROACH_MAX_JOINT_STEP_DEG)
+        )
+        self.assertTrue(all(
+            instruction.speed_percent == min(100, IK_PATH_APPROACH_SPEED_PERCENT)
+            for instruction in instructions
+        ))
+        self.assertEqual(instructions[-1].joints, {1: 35.0, 2: -7.0, 3: 0.0, 4: 0.0})
+
+    def test_path_approach_runs_only_before_first_repeated_lap(self):
+        approach = [self.parse("J1 5")]
+        path = [self.parse("J1 10"), self.parse("J1 0")]
+        batches = RobotDashboard._cycle_batches(path, approach, repeat=True)
+
+        self.assertEqual(next(batches), approach + path)
+        self.assertEqual(next(batches), path)
+
+    def test_move_speed_must_be_in_range(self):
+        for speed in (9, MAX_MOTION_SPEED_PERCENT + 1):
+            with self.subTest(speed=speed), self.assertRaises(CommandError):
+                self.parse(f"MOVE J1=30 SPEED={speed}")
+
+    def test_move_cannot_repeat_speed(self):
+        with self.assertRaises(CommandError):
+            self.parse("MOVE J1=30 SPEED=100 SPEED=150")
 
     def test_base_and_j1_are_duplicate_aliases(self):
         with self.assertRaises(CommandError):

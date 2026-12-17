@@ -30,6 +30,10 @@
   "gripper_open_deg": 180.0,
   "gripper_close_deg": 17.0,
   "baud": 115200,
+  "dark_mode": false,
+  "viewer_mode": "embedded",
+  "dry_run": false,
+  "repeat": false,
   "protocol": "ASCII_UART_LF",
   "ik": {
     "sign": [
@@ -51,11 +55,12 @@
     ],
     "level_deg": 0.0,
     "jog_step_mm": 10.0,
-    "path_step_mm": 20.0,
+    "path_step_mm": 35.0,
+    "speed_percent": 25,
     "method": "Spline (Catmull-Rom)",
     "closed": true,
-    "urdf": "",
+    "urdf": "C:\\Users\\doquolo\\Documents\\code\\rad_esp32\\urdf_radv1\\rad_v1\\urdf\\rad_v1.urdf",
     "pick_z_mm": 100.0,
-    "hand_trim_deg": 0.0
+    "hand_trim_deg": 11.953125
   }
 }

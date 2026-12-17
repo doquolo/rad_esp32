@@ -16,19 +16,26 @@
 
 ## 1. Dashboard
 
-- Slider jog riêng cho J1, J2, J3, J4 và J5.
-- La bàn/heading đọc setpoint J1 (BASE): 0° là hướng trước, góc dương quay theo chiều kim đồng hồ khi nhìn từ trên xuống.
-- Mô phỏng 2D nhìn nghiêng có **ba khâu tay J2–J4**; J1 được biểu diễn bằng la bàn. Màu đầu kẹp thay đổi theo mức mở/đóng J5.
+- Dashboard gọn với thanh công cụ, tab Robot/Program và cửa sổ cài đặt có các nhóm cấu hình robot, IK và giao diện.
+- Tab Robot hiển thị mô hình URDF 3D nhúng mặc định; có thể chuyển sang cửa sổ PyBullet riêng, xoay/zoom mô hình và mở rộng chế độ xem.
+- Mô hình có lớp vỏ tầm với hình học tối đa (xấp xỉ, không đảm bảo mọi điểm đều tới được); ô XYZ và bảng waypoint hiển thị kết quả giải IK cùng nguyên nhân không tới được.
+- IK có chế độ 2D top-down: biên vùng XY hợp lệ được tính theo solver và giới hạn khớp, cập nhật khi đổi Z; nhấn/chạm để chọn XY và Enter để di chuyển. Feedrate override có thể chỉnh ngay trên thanh công cụ 2D.
+- Đường dẫn URDF có thể chọn trong Settings → Appearance và được lưu trong `config.json` để tự nạp ở lần mở sau.
+- Jog riêng cho J1, J2, J3, J4 và J5. Heading J1 (BASE) được hiển thị bằng số: 0° là hướng trước, góc dương quay theo chiều kim đồng hồ khi nhìn từ trên xuống.
+- Hỗ trợ giao diện tối; cửa sổ chính mặc định 1280×720 và có thể thu nhỏ.
 - Gripper J5 có slider mức đóng 0–100%, nút OPEN/CLOSE và hai góc OPEN/CLOSE có thể hiệu chuẩn.
 - Trình soạn chu trình, kiểm tra cú pháp, START/STOP/EMERGENCY, lưu/mở file `.rbt`, `.gcode`, `.txt`.
 - **Add checkpoint to program** tự thêm pose hiện tại của đủ năm trục thành một lệnh `MOVE`.
+- IK mặc định dùng bước path 20 mm và feedrate override 200% (10× tốc độ ramp cũ); 100% tương đương 5×. Giá trị được ghi vào từng lệnh `MOVE` khi chạy hoặc xuất path.
+- Điểm bắt đầu path được tiếp cận ở tối đa 80% feedrate, chia bước khớp tối đa 15°; firmware giới hạn chuyển động khớp đầu tiên sau ARM ở 20%.
+- Path tự chèn thêm điểm để giới hạn bước thay đổi góc khớp còn tối đa 10° mỗi mẫu, trong giới hạn 4000 mẫu.
 - Lệnh nhanh: `WAIT 1.0`, `STOP`, `GRIP OPEN`, `GRIP CLOSE` và mẫu `MOVE`.
 - UART ASCII có request ID để ghép ACK đúng lệnh.
 - URDF là tùy chọn. Nếu nạp URDF, thứ tự các khớp quay cần là J1 base, J2, J3, J4 arm; revolute thứ năm (nếu có) được dùng cho J5 gripper.
 
 ## 2. Cài đặt Python
 
-Yêu cầu Python 3.10+ và Tkinter.
+Yêu cầu Python 3.10+, Tkinter và PyBullet (có trong `requirements.txt`) cho mô hình URDF 3D.
 
 ```bash
 python -m venv .venv
@@ -39,7 +46,7 @@ Windows:
 ```bat
 .venv\Scripts\activate
 pip install -r requirements.txt
-python robot_dashboard.py
+python main.py
 ```
 
 Linux/macOS:
@@ -47,10 +54,20 @@ Linux/macOS:
 ```bash
 source .venv/bin/activate
 pip install -r requirements.txt
-python robot_dashboard.py
+python main.py
 ```
 
 Dashboard mặc định mở ở chế độ **Chỉ mô phỏng – không gửi UART**.
+
+### Cấu trúc mã nguồn
+
+- `main.py`: điểm chạy ứng dụng.
+- `dashboard.py`: cửa sổ và điều khiển Tkinter.
+- `comm.py`: giao tiếp UART và ACK request ID.
+- `invkin.py`: động học ngược, URDF và nội suy đường đi.
+- `viewer.py`: mô phỏng PyBullet tùy chọn.
+- `common.py`: hằng số, parser lệnh và dữ liệu hướng dẫn.
+- `robot_dashboard.py`: file tương thích cũ; vẫn có thể chạy bằng `python robot_dashboard.py`.
 
 ## 3. Đấu nối ESP32 tham khảo
 
@@ -137,6 +154,7 @@ STOP
 | `J4 10` | Khớp tay thứ ba đến +10° |
 | `J5 25` | Servo gripper đến góc vật lý 25° |
 | `MOVE J1=30 J2=-20 J3=45 J4=10 J5=25` | Ra lệnh nhiều servo đồng thời |
+| `MOVE J1=30 J2=-20 SPEED=150` | Chạy chuyển động ở 150% feedrate override (7,5× tốc độ ramp cũ); bỏ qua tham số này để giữ tốc độ cũ |
 | `MOVE BASE=30 J2=...` | BASE là bí danh của J1; không viết cả BASE và J1 cùng một MOVE |
 | `GRIP OPEN` / `GRIP CLOSE` | Dùng OPEN/CLOSE angle đã cấu hình cho J5 |
 | `WAIT 1.0` | Chờ 1 giây ở máy tính rồi chạy dòng sau |
@@ -181,6 +199,7 @@ STATUS @50 ARMED=1 ESTOP=0 J1=30.0 J2=-20.0 J3=45.0 J4=10.0 J5=25.0
 ```
 
 - `OK @id` cho chuyển động được gửi khi setpoint PWM firmware đi hết ramp tới mục tiêu, không chứng minh servo vật lý đã tới vị trí.
+- `SPEED=n` tùy chọn trong `MOVE` đặt feedrate override J1–J4 (100% = 5× ramp cũ); bỏ qua tham số để giữ ramp cũ. J5 vẫn đổi trực tiếp tới góc đặt. Tăng tốc từ từ và kiểm tra cơ khí vì servo thật có thể không theo kịp lệnh.
 - `STATUS` trả setpoint J1–J5. Heading hiển thị từ J1.
 - `STOP` hủy ramp đang chạy và giữ setpoint hiện tại.
 - `ESTOP` khóa lệnh và detach PWM; cần E-stop phần cứng độc lập.
@@ -190,16 +209,16 @@ STATUS @50 ARMED=1 ESTOP=0 J1=30.0 J2=-20.0 J3=45.0 J4=10.0 J5=25.0
 ## 9. Kiểm thử
 
 ```bash
-python -m py_compile robot_dashboard.py test_parser.py
+python -m py_compile dashboard.py viewer.py common.py invkin.py test_parser.py test_invkin.py
 python -m unittest -v
 ```
 
-Unit tests kiểm tra đúng mapping J1–J5, alias BASE→J1, MOVE đa trục, giới hạn góc, gripper OPEN/CLOSE, STATUS parsing và UART request-ID ACK. Các test Python không thay thế biên dịch firmware bằng Arduino IDE hoặc thử nghiệm với ESP32/servo thật.
+Unit tests kiểm tra mapping J1–J5, MOVE và feedrate override, nội suy path thích nghi, gripper OPEN/CLOSE, STATUS parsing và UART request-ID ACK. Các test Python không thay thế biên dịch firmware hoặc thử nghiệm với ESP32/servo thật.
 
 ## 10. Giới hạn và an toàn
 
 - Heading, slider và checkpoint là setpoint; chưa có phản hồi vị trí thực.
-- Mô phỏng 2D là hình minh họa 3 khâu tay, không phải mô hình động học chính xác hoặc URDF.
+- Vỏ tầm với 3D là giới hạn hình học xấp xỉ, không đại diện cho mọi điểm IK hợp lệ; các giới hạn khớp có thể làm vùng thực tế nhỏ hơn.
 - `WAIT` chạy ở máy tính. Servo RC có thể chưa ổn định cơ học ngay khi ACK hoàn tất ramp PWM.
 - Bắt đầu thử không tải, tốc độ thấp và hành trình nhỏ; kiểm tra từng servo trước khi lắp tải.
 - Không dùng 100% gripper như “lực tối đa” nếu chưa có cảm biến và giới hạn lực độc lập.
