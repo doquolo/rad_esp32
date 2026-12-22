@@ -19,7 +19,7 @@
 - Dashboard gọn với thanh công cụ, tab Robot/Program và cửa sổ cài đặt có các nhóm cấu hình robot, IK và giao diện.
 - Tab Robot hiển thị mô hình URDF 3D nhúng mặc định; có thể chuyển sang cửa sổ PyBullet riêng, xoay/zoom mô hình và mở rộng chế độ xem.
 - Mô hình có lớp vỏ tầm với hình học tối đa (xấp xỉ, không đảm bảo mọi điểm đều tới được); ô XYZ và bảng waypoint hiển thị kết quả giải IK cùng nguyên nhân không tới được.
-- IK có chế độ 2D top-down: biên vùng XY hợp lệ được tính theo solver và giới hạn khớp, cập nhật khi đổi Z; nhấn/chạm để chọn XY và Enter để di chuyển. Feedrate override có thể chỉnh ngay trên thanh công cụ 2D.
+- IK có chế độ 2D top-down: đường liền là ước lượng IK đối xứng được căn giữa tại J1 (bỏ qua offset ngang của URDF chỉ khi vẽ); đường đứt là vùng tầm với hình học tối đa. Mục tiêu vẫn được kiểm tra bởi solver đầy đủ trước khi di chuyển. Cả hai cập nhật theo Z.
 - Đường dẫn URDF có thể chọn trong Settings → Appearance và được lưu trong `config.json` để tự nạp ở lần mở sau.
 - Jog riêng cho J1, J2, J3, J4 và J5. Heading J1 (BASE) được hiển thị bằng số: 0° là hướng trước, góc dương quay theo chiều kim đồng hồ khi nhìn từ trên xuống.
 - Hỗ trợ giao diện tối; cửa sổ chính mặc định 1280×720 và có thể thu nhỏ.
@@ -58,6 +58,12 @@ python main.py
 ```
 
 Dashboard mặc định mở ở chế độ **Chỉ mô phỏng – không gửi UART**.
+
+### Chọn tọa độ bằng camera
+
+Chạy `python camera.py`. Chương trình tự tìm các cạnh trong của dấu băng keo đen hình chữ L, fit chung hai cặp cạnh đối diện song song, rồi hiệu chỉnh keystone theo viewport 67 × 37 cm. Nhấp chuột phải để đặt A, chuột trái để đặt B; khoảng cách A–B theo mm hiển thị trên màn hình. Khoảng cách dùng hiệu chỉnh tỷ lệ toàn cục từ tham chiếu thước 60 mm (ban đầu đo được 48,1 mm). Nhấn `C` để xóa hai điểm, `R` để dò lại các cạnh hoặc `Q` để thoát. Phép hiệu chỉnh áp dụng cho mặt phẳng viewport; nó không thể xóa mặt bên của vật thể 3D nhô khỏi mặt phẳng đó.
+
+Trong dashboard, chọn tab **Camera** và nhấn **Start camera** để mở feed ngay trong cửa sổ chính. Bấm **Calibrate J1 origin** rồi nhấp trục quay J1 trong feed. Đặt robot ở J1=0°, bấm **Calibrate J1 frame** rồi nhấp một điểm trên trục hướng về phía trước của robot; góc khung camera được lưu và áp dụng cho cả tọa độ nhấp lẫn overlay, không thay đổi offset servo. Nhấp mục tiêu và nhấn Enter hoặc **Move to target**; mục tiêu vẫn được xác thực bởi IK đầy đủ trước khi gửi. Đường đứt hiển thị tầm với hình học tối đa đối xứng; đường liền là ước lượng IK đối xứng được căn giữa tại J1 (bỏ qua offset ngang của URDF chỉ khi vẽ). Biên tọa độ dùng kích thước viewport 67 × 37 cm trực tiếp, không áp dụng lần nữa hiệu chỉnh thước đo của công cụ độc lập. Chấm đỏ là TCP ước lượng từ setpoint servo hiện tại; servo RC không cung cấp phản hồi vị trí thực.
 
 ### Cấu trúc mã nguồn
 

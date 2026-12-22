@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
 import queue
@@ -11,6 +12,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
+import cv2 as cv
+
+from camera import (
+    RobotCameraPicker,
+    RectifiedCameraFeed,
+    encode_rgb_ppm,
+)
 from comm import SerialLink, list_ports
 from common import (
     ACK_TIMEOUT_S,
@@ -62,6 +70,16 @@ class RobotDashboard:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
+        self.camera_feed = RectifiedCameraFeed()
+        self.camera_picker = RobotCameraPicker()
+        self._camera_calibrating = False
+        self._camera_calibrating_frame = False
+        self._camera_image_region: tuple[float, float, int, int, int, int] | None = None
+        self._camera_progress_active = False
+        self.camera_feed_status_var = tk.StringVar(value="Camera stopped.")
+        self.camera_action_status_var = tk.StringVar(
+            value="Start the camera, mark the J1 origin, then calibrate the J1=0 frame."
+        )
         self.serial_link = SerialLink(self.events.put)
         self.viewer = PyBulletViewer(self._ik_add_3d_point)
         self.joint_count = DEFAULT_JOINTS
@@ -102,6 +120,7 @@ class RobotDashboard:
         self._load_default_viewer()
         self._apply_theme()
         self._render_viewer_loop()
+        self._render_camera_loop()
         self.root.after(80, self._poll_events)
 
     def _load_config(self) -> None:
@@ -119,6 +138,15 @@ class RobotDashboard:
             self.gripper_close_deg = float(cfg.get("gripper_close_deg", DEFAULT_GRIPPER_CLOSE_DEG))
             self.baud_var.set(str(int(cfg.get("baud", DEFAULT_BAUD))))
             self.dark_mode_var.set(bool(cfg.get("dark_mode", False)))
+            camera_cfg = cfg.get("camera", {})
+            if isinstance(camera_cfg, dict):
+                try:
+                    angle_deg = float(camera_cfg.get("frame_angle_deg", 0.0))
+                except (TypeError, ValueError):
+                    angle_deg = 0.0
+                self.camera_picker.frame_angle_rad = math.radians(
+                    angle_deg if math.isfinite(angle_deg) else 0.0
+                )
             viewer_mode = cfg.get("viewer_mode", "embedded")
             self.viewer_mode_var.set(viewer_mode if viewer_mode in ("embedded", "external") else "embedded")
             if self.min_deg >= self.max_deg or self.gripper_min_deg >= self.gripper_max_deg:
@@ -170,6 +198,9 @@ class RobotDashboard:
             "repeat": bool(self.repeat_var.get()),
             "protocol": "ASCII_UART_LF",
             "ik": self._ik_config_dict(),
+            "camera": {
+                "frame_angle_deg": math.degrees(self.camera_picker.frame_angle_rad)
+            },
         }
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
@@ -224,10 +255,13 @@ class RobotDashboard:
         self.mode_nb.pack(fill="both", expand=True, padx=7, pady=(0, 4))
         self.robot_tab = ttk.Frame(self.mode_nb, padding=5)
         self.prog_tab = ttk.Frame(self.mode_nb, padding=5)
+        self.camera_tab = ttk.Frame(self.mode_nb, padding=5)
         self.mode_nb.add(self.robot_tab, text="Robot")
         self.mode_nb.add(self.prog_tab, text="Program")
+        self.mode_nb.add(self.camera_tab, text="Camera")
         self._build_robot_tab(self.robot_tab)
         self._build_program_tab(self.prog_tab)
+        self._build_camera_tab(self.camera_tab)
         self.mode_nb.bind("<<NotebookTabChanged>>", self._on_mode_changed)
         self.root.bind("<Return>", self._ik_2d_return)
 
@@ -299,6 +333,59 @@ class RobotDashboard:
         syntax.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         ttk.Label(syntax, text="J1 45 | J2 -20 | J3 30 | J4 10 | J5 30 | MOVE J1=45 J2=-20 | GRIP OPEN/CLOSE | WAIT 1.0 | STOP",
                   font=("Consolas", 9), wraplength=1050).pack(anchor="w")
+
+    def _build_camera_tab(self, tab: ttk.Frame) -> None:
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(1, weight=1)
+        controls = ttk.Frame(tab)
+        controls.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        self.camera_start_btn = ttk.Button(controls, text="Start camera", command=self._camera_start)
+        self.camera_start_btn.pack(side="left", padx=(0, 4))
+        self.camera_stop_btn = ttk.Button(
+            controls, text="Stop camera", command=self._camera_stop, state="disabled"
+        )
+        self.camera_stop_btn.pack(side="left", padx=4)
+        self.camera_calibrate_btn = ttk.Button(
+            controls, text="Calibrate J1 origin", command=self._camera_calibrate_origin
+        )
+        self.camera_calibrate_btn.pack(side="left", padx=4)
+        self.camera_calibrate_frame_btn = ttk.Button(
+            controls, text="Calibrate J1 frame", command=self._camera_calibrate_frame
+        )
+        self.camera_calibrate_frame_btn.pack(side="left", padx=4)
+        ttk.Button(controls, text="Clear target", command=self._camera_clear_target).pack(
+            side="left", padx=4
+        )
+        self.camera_move_btn = ttk.Button(
+            controls, text="Move to target · Enter", command=self._camera_move_target
+        )
+        self.camera_move_btn.pack(side="left", padx=4)
+        ttk.Label(controls, text="Z plane (mm)").pack(side="left", padx=(14, 3))
+        ttk.Entry(controls, textvariable=self.ik_pick_z_var, width=7).pack(side="left")
+        ttk.Label(controls, text="Move speed %").pack(side="left", padx=(12, 3))
+        ttk.Spinbox(
+            controls, from_=MIN_MOTION_SPEED_PERCENT, to=MAX_MOTION_SPEED_PERCENT,
+            increment=10, width=6, textvariable=self.ik_speed_var
+        ).pack(side="left")
+
+        status = ttk.Frame(tab)
+        status.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        ttk.Label(status, textvariable=self.camera_feed_status_var).pack(anchor="w")
+        self.camera_progress = ttk.Progressbar(
+            status, mode="indeterminate", length=110, maximum=100
+        )
+        self.camera_progress.pack(side="right", padx=4)
+        self.camera_progress.pack_forget()
+        ttk.Label(status, textvariable=self.camera_action_status_var, foreground="#175cd3").pack(anchor="w")
+
+        self.camera_canvas = tk.Canvas(
+            tab, highlightthickness=0, background="#101828", cursor="crosshair"
+        )
+        self.camera_canvas.grid(row=1, column=0, sticky="nsew")
+        self.camera_canvas.bind("<Configure>", self._camera_canvas_configured)
+        self.camera_canvas.bind("<Button-1>", self._camera_canvas_pick)
+        self.camera_canvas.bind("<Button-3>", self._camera_canvas_pick)
+        self.camera_canvas.bind("<Return>", self._ik_2d_return)
 
     def open_settings(self) -> None:
         win = getattr(self, "settings_win", None)
@@ -560,6 +647,215 @@ class RobotDashboard:
         self._render_viewer_frame()
         self.root.after(120, self._render_viewer_loop)
 
+    def _render_camera_loop(self) -> None:
+        self._render_camera_frame()
+        self.root.after(50, self._render_camera_loop)
+
+    def _render_camera_frame(self) -> None:
+        if not hasattr(self, "camera_canvas"):
+            return
+        canvas = self.camera_canvas
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        frame, status, active = self.camera_feed.snapshot()
+        self.camera_feed_status_var.set(status)
+        state = self.camera_feed.state
+        in_transition = state in ("starting", "stopping")
+        if in_transition and not self._camera_progress_active:
+            self.camera_progress.pack(side="right", padx=4)
+            self.camera_progress.start(12)
+            self._camera_progress_active = True
+        elif not in_transition and self._camera_progress_active:
+            self.camera_progress.stop()
+            self.camera_progress.pack_forget()
+            self._camera_progress_active = False
+        self.camera_start_btn.configure(
+            text="Restart camera" if state == "stopping" else "Start camera",
+            state="disabled" if state in ("starting", "running") else "normal",
+        )
+        self.camera_stop_btn.configure(
+            state="normal" if state in ("starting", "running") else "disabled"
+        )
+        if width < 2 or height < 2:
+            return
+
+        canvas.delete("all")
+        self._camera_image_region = None
+        if frame is None:
+            canvas.create_text(
+                width / 2, height / 2, fill="#d0d5dd", text=status, justify="center",
+                width=max(100, width - 40)
+            )
+            return
+
+        self.camera_picker.active = active
+        if active:
+            plane_z_mm = self._ik_2d_height_mm()
+            plane_z_mm = plane_z_mm if plane_z_mm is not None else 0.0
+            boundary_key = self._ik_2d_boundary_signature(plane_z_mm)
+            if self._ik_2d_boundary_key != boundary_key:
+                self._ik_2d_schedule_boundary_update(boundary_key)
+            self.camera_picker.update_boundary(
+                self._ik_2d_boundary_segments,
+                plane_z_mm,
+                self._ik_2d_geometric_boundary_segments,
+            )
+            if self.camera_picker.origin is not None:
+                tcp = self._ik_tcp()
+                frame = self.camera_picker.draw(frame, (tcp[0] * 1000, tcp[1] * 1000))
+
+        source_height, source_width = frame.shape[:2]
+        scale = min(width / source_width, height / source_height)
+        image_width = max(1, round(source_width * scale))
+        image_height = max(1, round(source_height * scale))
+        resized = cv.resize(frame, (image_width, image_height), interpolation=cv.INTER_AREA)
+        rgb = cv.cvtColor(resized, cv.COLOR_BGR2RGB)
+        image_data = encode_rgb_ppm(rgb)
+        if image_data is None:
+            self.camera_feed_status_var.set("Could not encode the camera frame for display.")
+            return
+
+        self.camera_photo = tk.PhotoImage(data=image_data, format="PPM")
+        image_x = (width - image_width) / 2
+        image_y = (height - image_height) / 2
+        canvas.create_image(image_x, image_y, image=self.camera_photo, anchor="nw")
+        self._camera_image_region = (
+            image_x, image_y, image_width, image_height, source_width, source_height
+        )
+
+    def _camera_canvas_configured(self, _event=None) -> None:
+        self._render_camera_frame()
+
+    def _camera_start(self) -> None:
+        try:
+            self.camera_feed.start()
+        except RuntimeError as exc:
+            self.camera_feed_status_var.set(f"Camera could not start: {exc}")
+
+    def _camera_stop(self) -> None:
+        self.camera_feed.stop()
+        self.camera_feed_status_var.set("Stopping camera…")
+
+    def _camera_calibrate_origin(self) -> None:
+        self._camera_calibrating_frame = False
+        self.camera_calibrate_frame_btn.configure(text="Calibrate J1 frame")
+        self._camera_calibrating = True
+        self.camera_calibrate_btn.configure(text="Click J1 origin in feed…")
+        self.camera_action_status_var.set(
+            "Click the J1 rotation axis, then calibrate the frame with the robot at J1=0°."
+        )
+
+    def _camera_calibrate_frame(self) -> None:
+        if self.camera_picker.origin is None:
+            self.camera_action_status_var.set("Mark the J1 origin before calibrating the frame.")
+            return
+        self._camera_calibrating = False
+        self._camera_calibrating_frame = True
+        self.camera_calibrate_btn.configure(text="Calibrate J1 origin")
+        self.camera_calibrate_frame_btn.configure(text="Click J1=0° axis…")
+        self.camera_action_status_var.set(
+            "Set the robot to J1=0°. Click a point at least 40 mm along the robot's forward axis."
+        )
+
+    def _camera_apply_frame_calibration(self, x: int, y: int) -> None:
+        origin = self.camera_picker.origin
+        if origin is None:
+            self.camera_action_status_var.set("Mark the J1 origin before calibrating the frame.")
+            return
+        frame_angle = self.camera_picker.calibrate_frame_axis(x, y)
+        if frame_angle is None:
+            self.camera_action_status_var.set(
+                "Choose a point at least 40 mm from J1 along the J1=0° axis."
+            )
+            return
+        try:
+            self._save_config()
+        except OSError as exc:
+            self.camera_action_status_var.set(
+                f"Frame angle applied, but could not save it: {exc}"
+            )
+            return
+        self.camera_action_status_var.set(
+            f"Camera frame aligned to J1=0° ({math.degrees(frame_angle):+.2f}° rotation)."
+        )
+        self._render_camera_frame()
+
+    def _camera_canvas_pick(self, event) -> None:
+        region = self._camera_image_region
+        if region is None or not self.camera_picker.active:
+            return
+        image_x, image_y, image_width, image_height, source_width, source_height = region
+        if not (
+            image_x <= event.x < image_x + image_width
+            and image_y <= event.y < image_y + image_height
+        ):
+            return
+        x = round((event.x - image_x) * source_width / image_width)
+        y = round((event.y - image_y) * source_height / image_height)
+
+        if self._camera_calibrating_frame:
+            self._camera_calibrating_frame = False
+            self.camera_calibrate_frame_btn.configure(text="Calibrate J1 frame")
+            self._camera_apply_frame_calibration(x, y)
+        elif event.num == 3 or self._camera_calibrating:
+            self.camera_picker.on_mouse(cv.EVENT_RBUTTONDOWN, x, y, 0, None)
+            self._camera_calibrating = False
+            self.camera_calibrate_btn.configure(text="Calibrate J1 origin")
+            self.camera_action_status_var.set(
+                "J1 origin calibrated. Click a target, then press Enter or Move to target."
+            )
+        elif self.camera_picker.origin is None:
+            self.camera_action_status_var.set("Calibrate the J1 origin before selecting a target.")
+        else:
+            self.camera_picker.on_mouse(cv.EVENT_LBUTTONDOWN, x, y, 0, None)
+            if self.camera_picker.selected is not None:
+                _px, _py, target_x, target_y = self.camera_picker.selected
+                plane_z_mm = self._ik_2d_height_mm()
+                if plane_z_mm is None:
+                    self.camera_action_status_var.set("Z plane must be a finite value in millimetres.")
+                    self.camera_picker.selected = None
+                    return
+                self.ik_2d_target_selected = True
+                for var, value in zip(self.ik_goto_vars, (target_x, target_y, plane_z_mm)):
+                    var.set(f"{value:.1f}")
+                self.camera_action_status_var.set(
+                    f"Selected X={target_x:.1f}, Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
+                )
+        self.camera_canvas.focus_set()
+        self._render_camera_frame()
+
+    def _camera_clear_target(self) -> None:
+        self.camera_picker.selected = None
+        self.ik_2d_target_selected = False
+        self.camera_action_status_var.set("Camera target cleared.")
+        self._render_camera_frame()
+
+    def _camera_move_target(self) -> None:
+        selected = self.camera_picker.selected
+        plane_z_mm = self._ik_2d_height_mm()
+        if selected is None:
+            self.camera_action_status_var.set("Select a camera target before moving.")
+            return
+        if plane_z_mm is None:
+            self.camera_action_status_var.set("Z plane must be a finite value in millimetres.")
+            return
+        target_x, target_y = selected[2], selected[3]
+        self.camera_action_status_var.set(
+            f"Checking camera target X={target_x:.1f}, Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
+        )
+        self._ik_goto(
+            [target_x / 1000, target_y / 1000, plane_z_mm / 1000],
+            confirmation_parent=self.camera_tab,
+        )
+        self.camera_action_status_var.set(self.ik_status_var.get())
+
+    def _camera_tab_enter(self) -> None:
+        plane_z_mm = self._ik_2d_height_mm()
+        if plane_z_mm is not None:
+            key = self._ik_2d_boundary_signature(plane_z_mm)
+            if self._ik_2d_boundary_key != key:
+                self._ik_2d_schedule_boundary_update(key)
+        self._render_camera_frame()
+
     def _viewer_canvas_configured(self, _event=None) -> None:
         if self.ik_2d_view_var.get():
             self._draw_ik_2d_view()
@@ -630,16 +926,25 @@ class RobotDashboard:
         self._ik_2d_boundary_job = None
         self._ik_2d_scheduled_key = None
         plane_z_mm = self._ik_2d_height_mm()
-        if not self.ik_2d_view_var.get() or plane_z_mm is None:
+        camera_selected = (
+            self.mode_nb.select() == str(self.camera_tab) or self.camera_feed.running
+        )
+        if (not self.ik_2d_view_var.get() and not camera_selected) or plane_z_mm is None:
             return
         if self._ik_2d_boundary_signature(plane_z_mm) != key:
             self._ik_2d_needs_redraw = True
             self._draw_ik_2d_view()
             return
         self._ik_2d_boundary_segments = self._ik_2d_solve_boundary(plane_z_mm / 1000)
+        self._ik_2d_geometric_boundary_segments = self._ik_2d_geometric_boundary(
+            plane_z_mm / 1000
+        )
         self._ik_2d_boundary_key = key
         self._ik_2d_needs_redraw = True
-        self._draw_ik_2d_view()
+        if self.ik_2d_view_var.get():
+            self._draw_ik_2d_view()
+        if camera_selected:
+            self._render_camera_frame()
 
     def _ik_2d_solve_boundary(
         self, plane_z: float
@@ -657,13 +962,20 @@ class RobotDashboard:
             (ox - reach + index * step, oy - reach + index * step)
             for index in range(cells + 1)
         ]
+        boundary_ik = copy.copy(self.ik)
+        boundary_ik.d = 0.0
         z_offset = plane_z - oz
         reach_squared = reach * reach
         q_reference = self._ik_current_q()
         reachable = [[False] * (cells + 1) for _ in range(cells + 1)]
 
         def is_reachable(x: float, y: float) -> bool:
-            return self.ik.solve((x, y, plane_z), q_reference)[0] is not None
+            mirror_y = 2 * oy - y
+            # Center the display-only envelope on J1; movement still uses the full IK model.
+            return (
+                boundary_ik.solve((x, y, plane_z), q_reference)[0] is not None
+                and boundary_ik.solve((x, mirror_y, plane_z), q_reference)[0] is not None
+            )
 
         for iy, (_, y) in enumerate(coordinates):
             for ix, (x, _) in enumerate(coordinates):
@@ -724,6 +1036,29 @@ class RobotDashboard:
                     )
         return segments
 
+    def _ik_2d_geometric_boundary(
+        self, plane_z: float
+    ) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        radius_squared = self.ik.reach() ** 2 - (plane_z - self.ik.origin[2]) ** 2
+        if radius_squared <= 0:
+            return []
+        radius = math.sqrt(radius_squared)
+        yaw_low, yaw_high = self.ik.limits[0]
+        start_angle, end_angle = sorted(
+            (self.ik.geom.s1 * yaw_low, self.ik.geom.s1 * yaw_high)
+        )
+        steps = max(24, math.ceil((end_angle - start_angle) / math.radians(4)))
+        ox, oy, _oz = self.ik.origin
+        arc = [
+            (
+                ox + radius * math.cos(start_angle + (end_angle - start_angle) * index / steps),
+                oy + radius * math.sin(start_angle + (end_angle - start_angle) * index / steps),
+            )
+            for index in range(steps + 1)
+        ]
+        points = [(ox, oy), *arc, (ox, oy)]
+        return list(zip(points, points[1:]))
+
     def _draw_ik_2d_view(self) -> None:
         if not hasattr(self, "viewer_canvas"):
             return
@@ -769,6 +1104,7 @@ class RobotDashboard:
             self._ik_2d_cancel_boundary_update()
             self._ik_2d_boundary_key = boundary_key
             self._ik_2d_boundary_segments = []
+            self._ik_2d_geometric_boundary_segments = []
             canvas.create_text(
                 cx, cy - 14, fill=muted,
                 text=f"Z={plane_z_mm:.1f} mm is outside the geometric reach envelope"
@@ -776,15 +1112,20 @@ class RobotDashboard:
         elif self._ik_2d_boundary_key != boundary_key:
             self._ik_2d_schedule_boundary_update(boundary_key)
             canvas.create_text(cx, cy - 14, fill=muted, text="Calculating IK-valid XY boundary…")
-        elif self._ik_2d_boundary_segments:
-            for start, end in self._ik_2d_boundary_segments:
-                canvas.create_line(
-                    *to_screen(*start), *to_screen(*end), fill="#f79009", width=2
-                )
         else:
-            canvas.create_text(
-                cx, cy - 14, fill=muted, text="No IK-valid XY targets at this Z height"
-            )
+            for start, end in self._ik_2d_geometric_boundary_segments:
+                canvas.create_line(
+                    *to_screen(*start), *to_screen(*end), fill="#06b6d4", width=2, dash=(5, 4)
+                )
+            if self._ik_2d_boundary_segments:
+                for start, end in self._ik_2d_boundary_segments:
+                    canvas.create_line(
+                        *to_screen(*start), *to_screen(*end), fill="#f79009", width=2
+                    )
+            else:
+                canvas.create_text(
+                    cx, cy - 14, fill=muted, text="No IK-valid XY targets at this Z height"
+                )
 
         arm_points = [to_screen(point[0], point[1]) for point in self.ik.fk(self._ik_current_q())]
         for start, end in zip(arm_points, arm_points[1:]):
@@ -806,7 +1147,7 @@ class RobotDashboard:
             )
         canvas.create_text(
             8, height - 8, anchor="sw", fill=muted,
-            text=f"Z={plane_z_mm:.1f} mm · solid boundary = IK/joint-limit reach · grid {IK_2D_BOUNDARY_STEP_M * 1000:g} mm"
+            text=f"Z={plane_z_mm:.1f} mm · solid = centered IK estimate · dashed = geometric reach · grid {IK_2D_BOUNDARY_STEP_M * 1000:g} mm"
         )
         self._ik_2d_needs_redraw = False
 
@@ -821,6 +1162,14 @@ class RobotDashboard:
         if self.ik_2d_view_var.get():
             self._ik_2d_needs_redraw = True
             self._draw_ik_2d_view()
+        if hasattr(self, "camera_tab") and (
+            self.mode_nb.select() == str(self.camera_tab) or self.camera_feed.running
+        ):
+            if plane_z_mm is not None:
+                key = self._ik_2d_boundary_signature(plane_z_mm)
+                if self._ik_2d_boundary_key != key:
+                    self._ik_2d_schedule_boundary_update(key)
+            self._render_camera_frame()
 
     def _ik_2d_height_mm(self) -> Optional[float]:
         if not self._is_num(self.ik_pick_z_var.get()):
@@ -845,6 +1194,9 @@ class RobotDashboard:
         self._draw_ik_2d_view()
 
     def _ik_2d_return(self, _event=None):
+        if self.mode_nb.select() == str(self.camera_tab):
+            self._camera_move_target()
+            return "break"
         if (
             not self.ik_2d_view_var.get()
             or not self.ik_2d_target_selected
@@ -1456,6 +1808,9 @@ class RobotDashboard:
         self._ik_2d_needs_redraw = True
         self._ik_2d_boundary_key = None
         self._ik_2d_boundary_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        self._ik_2d_geometric_boundary_segments: list[
+            tuple[tuple[float, float], tuple[float, float]]
+        ] = []
         self._ik_2d_boundary_job = None
         self._ik_2d_scheduled_key = None
         self.ik_tcp_var = tk.StringVar(value="")
@@ -1533,8 +1888,11 @@ class RobotDashboard:
 
     # ---------------------------------------------------------------- UI
     def _on_mode_changed(self, _event=None) -> None:
-        if self.mode_nb.select() == str(self.robot_tab):
+        selected = self.mode_nb.select()
+        if selected == str(self.robot_tab):
             self._ik_enter()
+        elif selected == str(self.camera_tab):
+            self._camera_tab_enter()
 
     def _ik_enter(self) -> None:
         self._ik_draw()
@@ -1897,7 +2255,7 @@ class RobotDashboard:
             return
         self._ik_goto([float(v.get()) / 1000.0 for v in self.ik_goto_vars])
 
-    def _ik_goto(self, target) -> bool:
+    def _ik_goto(self, target, confirmation_parent: tk.Misc | None = None) -> bool:
         current = self._ik_current_servo()
         q, msg = self.ik.solve(target, self._ik_servo_to_q(current))
         if q is None:
@@ -1910,7 +2268,7 @@ class RobotDashboard:
         jump = max(abs(a - b) for a, b in zip(servo, current))
         if jump > IK_JUMP_CONFIRM_DEG and not messagebox.askokcancel(
                 "IK", f"Lệnh này làm một khớp xoay tới {jump:.0f}° (ví dụ khi đưa tay kẹp về song song mặt đất).\n"
-                      "Tiếp tục?"):
+                      "Tiếp tục?", parent=confirmation_parent or self.root):
             self.ik_status_var.set("Đã hủy.")
             return False
         self.ik_status_var.set("✓ OK")
@@ -2323,6 +2681,7 @@ class RobotDashboard:
 
     def on_close(self) -> None:
         self.stop_event.set()
+        self.camera_feed.stop()
         if self.serial_link.connected:
             try:
                 self.serial_link.send("STOP")
