@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from typing import TypedDict
 
 from common import DEFAULT_MAX_DEG, DEFAULT_MIN_DEG, Instruction
 
@@ -20,6 +21,149 @@ IK_PATH_MAX_JOINT_STEP_DEG = 10.0
 IK_PATH_APPROACH_SPEED_PERCENT = 80
 IK_PATH_APPROACH_MAX_JOINT_STEP_DEG = 15.0
 IK_MAX_PATH_SAMPLES = 4000
+J1_CALIBRATION_SERVO_ANGLES = (-90.0, -45.0, 0.0, 45.0, 90.0)
+
+
+class TcpCalibrationSample(TypedDict):
+    servo_angles_deg: list[float]
+    q1_deg: float
+    hand_pitch_deg: float
+    predicted_x_mm: float
+    predicted_y_mm: float
+    measured_x_mm: float
+    measured_y_mm: float
+    correction_forward_mm: float
+    correction_left_mm: float
+
+
+def validate_j1_calibration(points) -> list[tuple[float, float]]:
+    calibration = [(float(servo), float(angle)) for servo, angle in points]
+    if len(calibration) != len(J1_CALIBRATION_SERVO_ANGLES):
+        raise ValueError("J1 calibration requires five samples.")
+    if any(
+        abs(servo - expected) > 1e-6
+        for (servo, _angle), expected in zip(calibration, J1_CALIBRATION_SERVO_ANGLES)
+    ):
+        raise ValueError("J1 calibration samples must be at -90, -45, 0, 45, and 90 degrees.")
+    if any(not math.isfinite(value) for point in calibration for value in point):
+        raise ValueError("J1 calibration values must be finite.")
+
+    angles = [angle for _servo, angle in calibration]
+    deltas = [second - first for first, second in zip(angles, angles[1:])]
+    if not (all(delta > 0 for delta in deltas) or all(delta < 0 for delta in deltas)):
+        raise ValueError("Measured J1 angles must change monotonically across the calibration.")
+    if abs(angles[-1] - angles[0]) < 90 or abs(angles[-1] - angles[0]) > 220:
+        raise ValueError("Measured J1 calibration span is implausible.")
+    if abs(angles[2]) > 2:
+        raise ValueError("The measured J1 angle at the zero sample must be near zero.")
+    return calibration
+
+
+def validate_tcp_calibration_samples(samples) -> list[TcpCalibrationSample]:
+    if not isinstance(samples, list):
+        raise ValueError("Saved TCP calibration samples must be a list.")
+    if samples and not 3 <= len(samples) <= 5:
+        raise ValueError("TCP calibration must contain three to five samples.")
+
+    numeric_fields = (
+        "q1_deg",
+        "hand_pitch_deg",
+        "predicted_x_mm",
+        "predicted_y_mm",
+        "measured_x_mm",
+        "measured_y_mm",
+        "correction_forward_mm",
+        "correction_left_mm",
+    )
+    validated: list[TcpCalibrationSample] = []
+    for index, sample in enumerate(samples, start=1):
+        if not isinstance(sample, dict):
+            raise ValueError(f"TCP calibration sample {index} must be an object.")
+        servo_angles = sample.get("servo_angles_deg")
+        if not isinstance(servo_angles, list) or len(servo_angles) != 4:
+            raise ValueError(f"TCP calibration sample {index} must contain four servo angles.")
+        try:
+            angles = [float(value) for value in servo_angles]
+            values = {field: float(sample[field]) for field in numeric_fields}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"TCP calibration sample {index} contains invalid values.") from exc
+        if any(not math.isfinite(value) for value in (*angles, *values.values())):
+            raise ValueError(f"TCP calibration sample {index} values must be finite.")
+        validated.append({
+            "servo_angles_deg": angles,
+            **values,
+        })
+    return validated
+
+
+def average_tcp_calibration_corrections(
+    samples: list[TcpCalibrationSample],
+) -> tuple[float, float, float]:
+    if not 3 <= len(samples) <= 5:
+        raise ValueError("TCP calibration requires three to five samples.")
+    forward = [sample["correction_forward_mm"] for sample in samples]
+    left = [sample["correction_left_mm"] for sample in samples]
+    mean_forward = sum(forward) / len(samples)
+    mean_left = sum(left) / len(samples)
+    rms_spread = math.sqrt(
+        sum(
+            (forward_value - mean_forward) ** 2 + (left_value - mean_left) ** 2
+            for forward_value, left_value in zip(forward, left)
+        )
+        / len(samples)
+    )
+    return mean_forward, mean_left, rms_spread
+
+
+def _interpolate_calibration(points, value: float) -> float:
+    if value <= points[0][0]:
+        return points[0][1]
+    if value >= points[-1][0]:
+        return points[-1][1]
+    first, second = next(
+        (first, second)
+        for first, second in zip(points, points[1:])
+        if first[0] <= value <= second[0]
+    )
+    fraction = (value - first[0]) / (second[0] - first[0])
+    return first[1] + fraction * (second[1] - first[1])
+
+
+def j1_servo_to_ik_degrees(
+    servo_degrees: float, calibration: list[tuple[float, float]]
+) -> float:
+    return _interpolate_calibration(calibration, servo_degrees)
+
+
+def j1_ik_to_servo_degrees(
+    ik_degrees: float, calibration: list[tuple[float, float]]
+) -> float:
+    inverse = sorted((ik, servo) for servo, ik in calibration)
+    return _interpolate_calibration(inverse, ik_degrees)
+
+
+def tool_xy_offset_correction(
+    q1: float,
+    hand_pitch: float,
+    yaw_sense: float,
+    predicted_xy: tuple[float, float],
+    measured_xy: tuple[float, float],
+) -> tuple[float, float]:
+    """Return forward/left tool-offset corrections from a camera-measured XY error."""
+    values = (q1, hand_pitch, yaw_sense, *predicted_xy, *measured_xy)
+    if any(not math.isfinite(value) for value in values) or yaw_sense == 0:
+        raise ValueError("TCP calibration inputs must be finite and yaw sense nonzero.")
+    pitch_projection = math.cos(hand_pitch)
+    if abs(pitch_projection) < 0.2:
+        raise ValueError("TCP calibration requires the tool to be roughly horizontal.")
+
+    yaw = -yaw_sense * q1
+    cosine, sine = math.cos(yaw), math.sin(yaw)
+    error_x = measured_xy[0] - predicted_xy[0]
+    error_y = measured_xy[1] - predicted_xy[1]
+    forward = (cosine * error_x - sine * error_y) / pitch_projection
+    left = sine * error_x + cosine * error_y
+    return forward, left
 
 
 def _dot(a, b):

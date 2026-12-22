@@ -28,7 +28,7 @@
   "gripper_min_deg": 0.0,
   "gripper_max_deg": 180.0,
   "gripper_open_deg": 180.0,
-  "gripper_close_deg": 17.0,
+  "gripper_close_deg": 50.0,
   "baud": 115200,
   "dark_mode": false,
   "viewer_mode": "embedded",
@@ -48,22 +48,99 @@
       0.0,
       0.0
     ],
+    "j1_calibration": [
+      [
+        -90.0,
+        -83.84008550698775
+      ],
+      [
+        -45.0,
+        -46.06505617049756
+      ],
+      [
+        0.0,
+        -0.0
+      ],
+      [
+        45.0,
+        47.84577669690196
+      ],
+      [
+        90.0,
+        89.34350641189047
+      ]
+    ],
+    "tcp_calibration_samples": [
+      {
+        "servo_angles_deg": [
+          -4.3,
+          16.0,
+          33.2,
+          18.5
+        ],
+        "q1_deg": -4.401772034069765,
+        "hand_pitch_deg": 67.70000000000002,
+        "predicted_x_mm": 115.43023318697416,
+        "predicted_y_mm": 4.1959994623855685,
+        "measured_x_mm": 131.0795410618681,
+        "measured_y_mm": 13.520660833401802,
+        "correction_forward_mm": 43.00579773743889,
+        "correction_left_mm": 8.096074890894045
+      },
+      {
+        "servo_angles_deg": [
+          49.3,
+          5.5,
+          45.8,
+          16.3
+        ],
+        "q1_deg": 51.811115314111966,
+        "hand_pitch_deg": 67.60000000000001,
+        "predicted_x_mm": 56.77399134181421,
+        "predicted_y_mm": -79.73836091632148,
+        "measured_x_mm": 78.82228814488295,
+        "measured_y_mm": -97.83528702127406,
+        "correction_forward_mm": 73.09740376853951,
+        "correction_left_mm": 6.1409189943988505
+      },
+      {
+        "servo_angles_deg": [
+          -8.7,
+          43.2,
+          -8.1,
+          32.6
+        ],
+        "q1_deg": -8.905910859629529,
+        "hand_pitch_deg": 67.70000000000002,
+        "predicted_x_mm": 158.17897525147401,
+        "predicted_y_mm": 20.054200748027533,
+        "measured_x_mm": 168.25856728829686,
+        "measured_y_mm": 33.309128431095246,
+        "correction_forward_mm": 31.6508168428219,
+        "correction_left_mm": 11.53468004893727
+      }
+    ],
     "tool_mm": [
+      74.7699,
       0.0,
-      0.0,
-      0.0
+      -19.0864
     ],
     "level_deg": 0.0,
     "jog_step_mm": 10.0,
     "path_step_mm": 35.0,
-    "speed_percent": 25,
+    "speed_percent": 15,
     "method": "Spline (Catmull-Rom)",
     "closed": true,
-    "urdf": "C:\\Users\\doquolo\\Documents\\code\\rad_esp32\\urdf_radv1\\rad_v1\\urdf\\rad_v1.urdf",
-    "pick_z_mm": 100.0,
-    "hand_trim_deg": 7.03125
+    "urdf": "/home/nocnoc/Documents/rad_esp32/urdf_radv1/rad_v1/urdf/rad_v1.urdf",
+    "pick_z_mm": 60.0,
+    "hand_trim_deg": 67.65517241379311
   },
   "camera": {
-    "frame_angle_deg": -3.2575334680658385
+    "frame_angle_deg": 2.6957853909462766,
+    "origin_px": [
+      507.0,
+      340.0
+    ],
+    "grip_clearance_mm": 50.0
   }
 }
