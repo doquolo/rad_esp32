@@ -34,8 +34,12 @@ constexpr int JOINT4_MAX_ANGLE_DEG = 90;
 constexpr int JOINT5_SERVO_PIN = 26;
 constexpr int JOINT5_MIN_ANGLE_DEG = 0;
 constexpr int JOINT5_MAX_ANGLE_DEG = 180;
-constexpr int SERVO_MIN_PULSE_US = 500;
-constexpr int SERVO_MAX_PULSE_US = 2400;
+// Angle offsets move the logical center and both motion limits by the same
+// amount. For example, set J1 to -5 to center it at -5 degrees.
+constexpr int SERVO_CENTER_ANGLE_OFFSET_DEG[JOINT_COUNT] = {0, 0, 0, 0, 0};
+// Set these independently per joint to match each servo's pulse range.
+constexpr int SERVO_MIN_PULSE_US[JOINT_COUNT] = {500, 500, 500, 500, 500};
+constexpr int SERVO_MAX_PULSE_US[JOINT_COUNT] = {2500, 2500, 2500, 2500, 2500};
 
 constexpr int GRIPPER_BUTTON_PIN = 32;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;

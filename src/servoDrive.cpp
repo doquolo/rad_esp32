@@ -13,7 +13,7 @@ struct JointConfig {
   uint8_t servoPin;
   int minAngleDeg;
   int maxAngleDeg;
-  int servoAngleOffsetDeg;
+  int centerAngleDeg;
   bool invertDirection;
 };
 
@@ -27,41 +27,59 @@ struct JointState {
 };
 
 const JointConfig jointConfigs[JOINT_COUNT] = {
-    {JOINT1_SERVO_PIN, JOINT1_MIN_ANGLE_DEG, JOINT1_MAX_ANGLE_DEG, 90,
+    {JOINT1_SERVO_PIN, JOINT1_MIN_ANGLE_DEG, JOINT1_MAX_ANGLE_DEG, 0,
      SERVO_DIRECTION_INVERTED[0]},
-    {JOINT2_SERVO_PIN, JOINT2_MIN_ANGLE_DEG, JOINT2_MAX_ANGLE_DEG, 90,
+    {JOINT2_SERVO_PIN, JOINT2_MIN_ANGLE_DEG, JOINT2_MAX_ANGLE_DEG, 0,
      SERVO_DIRECTION_INVERTED[1]},
-    {JOINT3_SERVO_PIN, JOINT3_MIN_ANGLE_DEG, JOINT3_MAX_ANGLE_DEG, 90,
+    {JOINT3_SERVO_PIN, JOINT3_MIN_ANGLE_DEG, JOINT3_MAX_ANGLE_DEG, 0,
      SERVO_DIRECTION_INVERTED[2]},
-    {JOINT4_SERVO_PIN, JOINT4_MIN_ANGLE_DEG, JOINT4_MAX_ANGLE_DEG, 90,
+    {JOINT4_SERVO_PIN, JOINT4_MIN_ANGLE_DEG, JOINT4_MAX_ANGLE_DEG, 0,
      SERVO_DIRECTION_INVERTED[3]},
-    {JOINT5_SERVO_PIN, JOINT5_MIN_ANGLE_DEG, JOINT5_MAX_ANGLE_DEG, 0,
+    {JOINT5_SERVO_PIN, JOINT5_MIN_ANGLE_DEG, JOINT5_MAX_ANGLE_DEG, 90,
      SERVO_DIRECTION_INVERTED[4]},
 };
 
 JointState joints[JOINT_COUNT] = {
-    {{}, false, STARTUP_POSE_ANGLE_DEG, STARTUP_POSE_ANGLE_DEG, 0.0f,
-     STARTUP_POSE_ANGLE_DEG},
-    {{}, false, STARTUP_POSE_ANGLE_DEG, STARTUP_POSE_ANGLE_DEG, 0.0f,
-     STARTUP_POSE_ANGLE_DEG},
-    {{}, false, STARTUP_POSE_ANGLE_DEG, STARTUP_POSE_ANGLE_DEG, 0.0f,
-     STARTUP_POSE_ANGLE_DEG},
-    {{}, false, STARTUP_POSE_ANGLE_DEG, STARTUP_POSE_ANGLE_DEG, 0.0f,
-     STARTUP_POSE_ANGLE_DEG},
-    {{}, false, JOINT5_MIN_ANGLE_DEG, JOINT5_MIN_ANGLE_DEG, 0.0f,
-     JOINT5_MIN_ANGLE_DEG},
+    {{}, false, STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[0],
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[0], 0.0f,
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[0]},
+    {{}, false, STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[1],
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[1], 0.0f,
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[1]},
+    {{}, false, STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[2],
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[2], 0.0f,
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[2]},
+    {{}, false, STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[3],
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[3], 0.0f,
+     STARTUP_POSE_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[3]},
+    {{}, false, JOINT5_MIN_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[4],
+     JOINT5_MIN_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[4], 0.0f,
+     JOINT5_MIN_ANGLE_DEG + SERVO_CENTER_ANGLE_OFFSET_DEG[4]},
 };
 
 bool servosArmed = false;
 uint16_t motionSpeedPercent = DEFAULT_MOTION_SPEED_PERCENT;
 unsigned long lastMotionUpdateUs = 0;
 
+int minAngleForJoint(uint8_t jointIndex) {
+  return jointConfigs[jointIndex].minAngleDeg +
+         SERVO_CENTER_ANGLE_OFFSET_DEG[jointIndex];
+}
+
+int maxAngleForJoint(uint8_t jointIndex) {
+  return jointConfigs[jointIndex].maxAngleDeg +
+         SERVO_CENTER_ANGLE_OFFSET_DEG[jointIndex];
+}
+
 int pulseWidthForAngle(uint8_t jointIndex, int logicalAngle) {
   const JointConfig &config = jointConfigs[jointIndex];
   const int direction = config.invertDirection ? -1 : 1;
+  const int logicalCenter =
+      config.centerAngleDeg + SERVO_CENTER_ANGLE_OFFSET_DEG[jointIndex];
   const int physicalAngle =
-      config.servoAngleOffsetDeg + direction * logicalAngle;
-  return map(physicalAngle, 0, 180, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+      90 + direction * (logicalAngle - logicalCenter);
+  return map(physicalAngle, 0, 180, SERVO_MIN_PULSE_US[jointIndex],
+             SERVO_MAX_PULSE_US[jointIndex]);
 }
 
 void updateJointMotion(uint8_t jointIndex, float deltaSeconds) {
@@ -91,10 +109,9 @@ void updateJointMotion(uint8_t jointIndex, float deltaSeconds) {
     joint.positionDeg = joint.targetAngleDeg;
     joint.velocityDegPerSec = 0.0f;
   } else {
-    const JointConfig &config = jointConfigs[jointIndex];
     joint.positionDeg =
-        constrain(nextPosition, static_cast<float>(config.minAngleDeg),
-                  static_cast<float>(config.maxAngleDeg));
+        constrain(nextPosition, static_cast<float>(minAngleForJoint(jointIndex)),
+                  static_cast<float>(maxAngleForJoint(jointIndex)));
   }
 
   const int outputAngle = static_cast<int>(lroundf(joint.positionDeg));
@@ -114,8 +131,8 @@ bool attachOutputs() {
   for (uint8_t i = 0; i < JOINT_COUNT; ++i) {
     JointState &joint = joints[i];
     joint.servo.setPeriodHertz(1000000UL / SERVO_FRAME_US);
-    joint.servo.attach(jointConfigs[i].servoPin, SERVO_MIN_PULSE_US,
-                       SERVO_MAX_PULSE_US);
+    joint.servo.attach(jointConfigs[i].servoPin, SERVO_MIN_PULSE_US[i],
+                       SERVO_MAX_PULSE_US[i]);
     joint.attached = joint.servo.attached();
     if (!joint.attached) {
       detachOutputs();
@@ -144,11 +161,11 @@ bool isArmed() { return servosArmed; }
 bool isAttached(uint8_t jointIndex) { return joints[jointIndex].attached; }
 
 int minAngle(uint8_t jointIndex) {
-  return jointConfigs[jointIndex].minAngleDeg;
+  return minAngleForJoint(jointIndex);
 }
 
 int maxAngle(uint8_t jointIndex) {
-  return jointConfigs[jointIndex].maxAngleDeg;
+  return maxAngleForJoint(jointIndex);
 }
 
 int targetAngle(uint8_t jointIndex) {

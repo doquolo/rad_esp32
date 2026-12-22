@@ -49,3 +49,17 @@ Servo direction can be inverted independently for each joint by setting the
 corresponding entry in `SERVO_DIRECTION_INVERTED` in `src/config.hpp` to
 `true`. This changes the physical output direction without changing command
 angles or reported positions.
+
+Servo angle and pulse calibration are configured per joint in `src/config.hpp`;
+array order is J1 through J5. Set an entry in `SERVO_CENTER_ANGLE_OFFSET_DEG`
+to shift that joint's logical center and its motion limits together. For
+example, setting J1 to `-5` makes `-5` degrees its center and shifts its
+default motion range from -90..90 to -95..85 degrees.
+
+`SERVO_MIN_PULSE_US` and `SERVO_MAX_PULSE_US` tune the pulse range
+independently. Defaults preserve the original 500–2400 µs range; the pulse at
+the configured angle center is automatically the range midpoint (1450 µs by
+default). For a servo that uses 500–2500 µs, set its minimum and maximum
+entries to `500` and `2500`; the center pulse will be 1500 µs. Verify the
+servo's safe pulse limits before powering it. Changes take effect after
+rebuilding and uploading the firmware.
