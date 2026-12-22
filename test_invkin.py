@@ -138,6 +138,33 @@ class IKReachabilityBoundaryTests(unittest.TestCase):
 
 
 class CameraCoordinateMappingTests(unittest.TestCase):
+    def test_disconnected_camera_stays_in_error_state_without_a_frame(self):
+        class ClosedCapture:
+            def isOpened(self):
+                return False
+
+            def release(self):
+                pass
+
+        feed = RectifiedCameraFeed()
+        with mock.patch("camera.cv.VideoCapture", return_value=ClosedCapture()):
+            feed.start()
+            deadline = time.monotonic() + 1
+            while feed.state == "starting" and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        frame, status, active = feed.snapshot()
+        self.assertEqual(feed.state, "error")
+        self.assertFalse(feed.running)
+        self.assertFalse(feed.connected)
+        self.assertIsNone(frame)
+        self.assertFalse(active)
+        self.assertIn("Cannot open camera", status)
+
+        feed.stop()
+        self.assertEqual(feed.state, "stopped")
+        self.assertIn("stopped", feed.snapshot()[1].lower())
+
     def test_rectified_camera_axes_match_robot_top_down_axes(self):
         origin = (410.0, 270.0)
 

@@ -1,5 +1,7 @@
 """Automatically rectify a taped workspace and read coordinates from camera taps."""
 
+from __future__ import annotations
+
 import itertools
 import math
 import sys
@@ -528,6 +530,11 @@ class RectifiedCameraFeed:
     def running(self) -> bool:
         return self.state in ("starting", "running", "stopping")
 
+    @property
+    def connected(self) -> bool:
+        with self._lock:
+            return self._state == "running" and self._active
+
     def start(self) -> None:
         with self._lock:
             if self._state in ("starting", "running"):
@@ -536,6 +543,9 @@ class RectifiedCameraFeed:
                 self._restart_requested = True
                 self._status = "Camera restart queued until the current stream closes."
                 return
+            if self._state == "error":
+                self._frame = None
+                self._active = False
             self._restart_requested = False
             self._stop_event.clear()
             self._state = "starting"
@@ -551,6 +561,11 @@ class RectifiedCameraFeed:
                 self._state = "stopping"
                 self._status = "Stopping camera…"
                 self._stop_event.set()
+            elif self._state == "error":
+                self._state = "stopped"
+                self._frame = None
+                self._status = "Camera stopped."
+                self._active = False
 
     def snapshot(self) -> tuple[np.ndarray | None, str, bool]:
         with self._lock:

@@ -668,12 +668,25 @@ class RobotDashboard:
             self.camera_progress.stop()
             self.camera_progress.pack_forget()
             self._camera_progress_active = False
+        start_text = "Retry camera" if state == "error" else (
+            "Restart camera" if state == "stopping" else "Start camera"
+        )
         self.camera_start_btn.configure(
-            text="Restart camera" if state == "stopping" else "Start camera",
+            text=start_text,
             state="disabled" if state in ("starting", "running") else "normal",
         )
         self.camera_stop_btn.configure(
             state="normal" if state in ("starting", "running") else "disabled"
+        )
+        camera_live = frame is not None and active
+        self.camera_calibrate_btn.configure(
+            state="normal" if camera_live else "disabled"
+        )
+        self.camera_calibrate_frame_btn.configure(
+            state="normal" if camera_live else "disabled"
+        )
+        self.camera_move_btn.configure(
+            state="normal" if camera_live and self.camera_picker.selected is not None else "disabled"
         )
         if width < 2 or height < 2:
             return
