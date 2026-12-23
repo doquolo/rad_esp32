@@ -61,6 +61,11 @@ RAD_V1_JOINTS = [
     UrdfJoint("Revolute_5", (0.0827028, -0.00749997, 0.0355), (-3.6001e-07, 1.0, -2.93353e-08), -1.5708, 1.5708),
 ]
 
+# Gripper centre relative to the J4 axis (forward, up, left), taken from the g1_1 link's
+# inertial origin in rad_v1.urdf.  The gripper is mounted over the base axis, so the J4
+# axis itself sits ~23 mm to the side of the gripper.
+RAD_V1_GRIPPER_CENTER = (0.0022779, 0.0, -0.0224214)
+
 
 @dataclass
 class ArmGeometry:
@@ -74,9 +79,10 @@ class ArmGeometry:
     sp: tuple             # +-1 for each pitch joint relative to the pitch axis
     reach_sign: float     # -1 if the arm reaches towards -radial when J1 = 0
     base: tuple = (0.0, 0.0, 0.0)   # J1 joint origin in the base_link frame as (radial, lateral, up)
+    tcp: tuple = (0.0, 0.0, 0.0)    # gripper centre from the J4 axis as (forward, up, left)
 
 
-def geometry_from_joints(js) -> ArmGeometry:
+def geometry_from_joints(js, tcp=(0.0, 0.0, 0.0)) -> ArmGeometry:
     if len(js) != 4:
         raise ValueError("Cần đúng 4 khớp quay (yaw + 3 khớp gập).")
     a1 = _unit(js[0].axis)
@@ -104,11 +110,11 @@ def geometry_from_joints(js) -> ArmGeometry:
     pb = _rot2(l1, th2)
     pc = (p2[0] + pb[0] + _rot2(l2, th2 + th3)[0], 0.0)
     return ArmGeometry([j.name for j in js], [(j.lower, j.upper) for j in js], p2, l1, l2, lat, s1, sp,
-                       -1.0 if pc[0] < 0 else 1.0, base)
+                       -1.0 if pc[0] < 0 else 1.0, base, tcp)
 
 
 def default_geometry() -> ArmGeometry:
-    return geometry_from_joints(RAD_V1_JOINTS)
+    return geometry_from_joints(RAD_V1_JOINTS, RAD_V1_GRIPPER_CENTER)
 
 
 def parse_urdf_geometry(path: str) -> ArmGeometry:
@@ -143,7 +149,13 @@ def parse_urdf_geometry(path: str) -> ArmGeometry:
         raise ValueError(f"URDF có {len(active)} khớp quay; cần 4 (J1 yaw + J2/J3/J4 gập).")
     if any(abs(v) > 1e-6 for j in active for v in j[4]):
         raise ValueError("Origin của khớp có rpy khác 0 – chưa được hỗ trợ.")
-    return geometry_from_joints([j[3] for j in active])
+    tcp = (0.0, 0.0, 0.0)
+    gripper = next((link for link in root.findall("link") if link.get("name") == cur), None)
+    inertial_origin = gripper.find("inertial/origin") if gripper is not None else None
+    if inertial_origin is not None:
+        dx, dy, dz = floats(inertial_origin.get("xyz"), "0 0 0")
+        tcp = (dx, dz, dy)
+    return geometry_from_joints([j[3] for j in active], tcp)
 
 
 class ArmIK:
@@ -157,8 +169,11 @@ class ArmIK:
         self.set_tool(0.0, 0.0, 0.0)
 
     def set_tool(self, forward: float, up: float, left: float) -> None:
-        """Tool point relative to the wrist (J4 axis), metres, in the hand frame."""
+        """Tool point offset from the gripper centre, metres, in the hand frame."""
         g = self.geom
+        forward += g.tcp[0]
+        up += g.tcp[1]
+        left += g.tcp[2]
         self.tp = (g.reach_sign * forward, up)
         self.tn = -g.reach_sign * left
         self.d = sum(g.lat) + self.tn

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import math
 import queue
@@ -914,7 +913,7 @@ class RobotDashboard:
             plane_z_mm, self.ik.reach(), *self.ik.origin,
             self.ik.level, self.ik.trim, *self.ik.tp, self.ik.tn, self.ik.d,
         ]
-        for name in ("p2", "l1", "l2", "lat", "s1", "sp", "reach_sign", "base"):
+        for name in ("p2", "l1", "l2", "lat", "s1", "sp", "reach_sign", "base", "tcp"):
             value = getattr(geom, name)
             values.extend(value if isinstance(value, (tuple, list)) else (value,))
         values.extend(limit for pair in self.ik.limits for limit in pair)
@@ -975,20 +974,13 @@ class RobotDashboard:
             (ox - reach + index * step, oy - reach + index * step)
             for index in range(cells + 1)
         ]
-        boundary_ik = copy.copy(self.ik)
-        boundary_ik.d = 0.0
         z_offset = plane_z - oz
         reach_squared = reach * reach
         q_reference = self._ik_current_q()
         reachable = [[False] * (cells + 1) for _ in range(cells + 1)]
 
         def is_reachable(x: float, y: float) -> bool:
-            mirror_y = 2 * oy - y
-            # Center the display-only envelope on J1; movement still uses the full IK model.
-            return (
-                boundary_ik.solve((x, y, plane_z), q_reference)[0] is not None
-                and boundary_ik.solve((x, mirror_y, plane_z), q_reference)[0] is not None
-            )
+            return self.ik.solve((x, y, plane_z), q_reference)[0] is not None
 
         for iy, (_, y) in enumerate(coordinates):
             for ix, (x, _) in enumerate(coordinates):
@@ -1160,7 +1152,7 @@ class RobotDashboard:
             )
         canvas.create_text(
             8, height - 8, anchor="sw", fill=muted,
-            text=f"Z={plane_z_mm:.1f} mm · solid = centered IK estimate · dashed = geometric reach · grid {IK_2D_BOUNDARY_STEP_M * 1000:g} mm"
+            text=f"Z={plane_z_mm:.1f} mm · solid = IK-valid with joint limits · dashed = geometric reach · grid {IK_2D_BOUNDARY_STEP_M * 1000:g} mm"
         )
         self._ik_2d_needs_redraw = False
 
@@ -2063,7 +2055,7 @@ class RobotDashboard:
         bold, grey = ("Segoe UI", 9, "bold"), "#667085"
         row = ttk.Frame(cfg)
         row.pack(fill="x")
-        ttk.Label(row, text="Điểm công cụ (mm) – trước / lên / trái so với cổ tay J4:").pack(side="left")
+        ttk.Label(row, text="Điểm công cụ (mm) – trước / lên / trái so với tâm tay kẹp:").pack(side="left")
         row = ttk.Frame(cfg)
         row.pack(fill="x", pady=(2, 4))
         for var in self.ik_tool_vars:

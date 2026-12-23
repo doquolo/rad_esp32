@@ -2,6 +2,7 @@ import math
 import threading
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -16,8 +17,8 @@ from camera import (
     rectified_pixel_to_robot_mm,
     robot_mm_to_rectified_pixel,
 )
-from dashboard import RobotDashboard
-from invkin import ArmIK, default_geometry, solve_adaptive_path
+from dashboard import IK_2D_BOUNDARY_REFINE_M, RobotDashboard
+from invkin import ArmIK, default_geometry, parse_urdf_geometry, solve_adaptive_path
 
 
 class AdaptivePathTests(unittest.TestCase):
@@ -87,33 +88,53 @@ class IKReachabilityBoundaryTests(unittest.TestCase):
             all(math.isfinite(value) for segment in segments for point in segment for value in point)
         )
 
-    def test_xy_boundary_is_symmetric_about_the_robot_left_right_axis(self):
+    def test_default_tcp_is_the_gripper_centre(self):
         dashboard = self.make_dashboard()
+        plane_z = 0.1
 
-        segments = dashboard._ik_2d_solve_boundary(0.1)
-        center_y = dashboard.ik.origin[1]
-        boundary_points = {
-            (round(point[0], 5), round(point[1], 5))
-            for segment in segments
+        self.assertLess(abs(dashboard.ik.d), 0.002)
+        for y in (-0.1362, 0.1362):
+            self.assertIsNotNone(
+                dashboard.ik.solve((0.0221, y, plane_z), [0.0] * 4)[0]
+            )
+
+    def test_boundary_is_symmetric_about_the_j1_centerline(self):
+        dashboard = self.make_dashboard()
+        points = [
+            point for segment in dashboard._ik_2d_solve_boundary(0.1)
             for point in segment
-        }
-        mirrored_points = {
-            (x, round(2 * center_y - y, 5))
-            for x, y in boundary_points
-        }
+        ]
+        origin_y = dashboard.ik.origin[1]
 
-        self.assertEqual(boundary_points, mirrored_points)
+        worst = max(
+            min(math.dist((x, 2 * origin_y - y), (qx, qy)) for qx, qy in points)
+            for x, y in points
+        )
+        self.assertLess(worst, 0.003)
 
-    def test_display_boundary_is_centered_without_changing_the_motion_model(self):
+    def test_parsed_urdf_gripper_centre_matches_the_bundled_geometry(self):
+        urdf = Path(__file__).parent / "urdf_radv1" / "rad_v1" / "urdf" / "rad_v1.urdf"
+        parsed = parse_urdf_geometry(str(urdf))
+
+        for parsed_value, bundled_value in zip(parsed.tcp, default_geometry().tcp):
+            self.assertAlmostEqual(parsed_value, bundled_value, places=5)
+
+    def test_boundary_points_lie_on_the_ik_transition(self):
         dashboard = self.make_dashboard()
-        original_lateral_offset = dashboard.ik.d
-        origin_x = dashboard.ik.origin[0]
+        plane_z = 0.1
+        points = [
+            point for segment in dashboard._ik_2d_solve_boundary(plane_z)
+            for point in segment
+        ]
+        self.assertTrue(points)
 
-        segments = dashboard._ik_2d_solve_boundary(0.05)
-        points = [point for segment in segments for point in segment]
-
-        self.assertAlmostEqual(min(abs(x - origin_x) for x, _y in points), 0.0, delta=1e-6)
-        self.assertEqual(dashboard.ik.d, original_lateral_offset)
+        offset = 2 * IK_2D_BOUNDARY_REFINE_M
+        for x, y in points:
+            inside = any(
+                dashboard.ik.solve((x + dx, y + dy, plane_z), [0.0] * 4)[0] is not None
+                for dx, dy in ((offset, 0), (-offset, 0), (0, offset), (0, -offset))
+            )
+            self.assertTrue(inside, (x, y))
 
     def test_geometric_limit_is_a_larger_symmetric_reach_sector(self):
         dashboard = self.make_dashboard()
