@@ -29,7 +29,8 @@
 - **Add checkpoint to program** tự thêm pose hiện tại của đủ năm trục thành một lệnh `MOVE`.
 - IK mặc định dùng bước path 20 mm và feedrate override 200% (10× tốc độ ramp cũ); 100% tương đương 5×. Giá trị được ghi vào từng lệnh `MOVE` khi chạy hoặc xuất path.
 - Điểm bắt đầu path được tiếp cận ở tối đa 80% feedrate, chia bước khớp tối đa 15°; firmware giới hạn chuyển động khớp đầu tiên sau ARM ở 20%.
-- Path tự chèn thêm điểm để giới hạn bước thay đổi góc khớp còn tối đa 10° mỗi mẫu, trong giới hạn 4000 mẫu.
+- Path tự chèn thêm điểm để giới hạn bước thay đổi góc khớp còn tối đa 20° mỗi mẫu, trong giới hạn 4000 mẫu; sau đó các mẫu được chia đều lại theo khoảng cách góc khớp để tốc độ mỗi lệnh `MOVE` đều nhau (giảm giật). Các waypoint vẫn được giữ đúng vị trí.
+- Ví dụ path TCP nâng lên/hạ xuống trong lúc di chuyển ngang: `examples/bounce_path.json` (mở bằng **Mở path…** trong tab Robot).
 - Lệnh nhanh: `WAIT 1.0`, `STOP`, `GRIP OPEN`, `GRIP CLOSE` và mẫu `MOVE`.
 - UART ASCII có request ID để ghép ACK đúng lệnh.
 - URDF là tùy chọn. Nếu nạp URDF, thứ tự các khớp quay cần là J1 base, J2, J3, J4 arm; revolute thứ năm (nếu có) được dùng cho J5 gripper.

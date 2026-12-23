@@ -1,0 +1,14 @@
+{
+  "name": "end_effector_bounce",
+  "description": "End effector sweeps from +Y to -Y at X=120 mm while hopping up and down twice (Z 75 -> 140 -> 75 -> 140 -> 75 mm). Load with the IK path 'Mo path...' button.",
+  "method": "Spline (Catmull-Rom)",
+  "step_mm": 35.0,
+  "closed": false,
+  "waypoints_mm": [
+    [120.0, 100.0, 75.0],
+    [120.0, 50.0, 140.0],
+    [120.0, 0.0, 75.0],
+    [120.0, -50.0, 140.0],
+    [120.0, -100.0, 75.0]
+  ]
+}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from common import DEFAULT_MAX_DEG, DEFAULT_MIN_DEG, Instruction
 IK_JOINT_LABELS = ("J1", "J2", "J3", "J4")
 IK_JUMP_CONFIRM_DEG = 30.0     # ask before a single move swings a joint more than this
 IK_PATH_JUMP_WARN_DEG = 25.0   # per-sample joint change that hints at an IK branch flip
-IK_PATH_MAX_JOINT_STEP_DEG = 10.0
+IK_PATH_MAX_JOINT_STEP_DEG = 20.0
 IK_PATH_APPROACH_SPEED_PERCENT = 80
 IK_PATH_APPROACH_MAX_JOINT_STEP_DEG = 15.0
 IK_MAX_PATH_SAMPLES = 4000
@@ -505,6 +506,67 @@ def sample_path(points, spline: bool, step: float, closed: bool = False):
     return out
 
 
+def _max_joint_step_deg(servo_a, servo_b) -> float:
+    return max(abs(a - b) for a, b in zip(servo_a, servo_b))
+
+
+def _uniform_step_entries(entries, q_to_servo, max_step_deg, min_intervals):
+    """Resample a solved path so every command changes the largest servo by the
+    same amount, holding the joint-space density chosen by the path step (or the
+    max joint step when that is finer).  Uneven sample spacing makes the firmware
+    ramp alternate between fast and slow steps, which shows up as jitter.
+    Waypoints (entries carrying ``wp``) stay exact so corners are not rounded."""
+    if len(entries) < 2:
+        return entries
+    servos = [q_to_servo(entry["q"]) for entry in entries]
+    cum = [0.0]
+    for first, second in zip(servos, servos[1:]):
+        cum.append(cum[-1] + _max_joint_step_deg(first, second))
+    total = cum[-1]
+    if total <= 1e-9:
+        return entries
+
+    target_step = min(max_step_deg, total / max(1, min_intervals))
+    anchors = sorted(
+        {0, len(entries) - 1}
+        | {index for index, entry in enumerate(entries) if entry["wp"] is not None}
+    )
+
+    def point_at(distance):
+        index = bisect.bisect_right(cum, distance) - 1
+        index = max(0, min(len(entries) - 2, index))
+        span = cum[index + 1] - cum[index]
+        fraction = (distance - cum[index]) / span if span > 1e-12 else 0.0
+        fraction = max(0.0, min(1.0, fraction))
+        first, second = entries[index], entries[index + 1]
+        return {
+            "p": tuple(a + (b - a) * fraction for a, b in zip(first["p"], second["p"])),
+            "wp": None,
+            "ok": True,
+            "q": tuple(a + (b - a) * fraction for a, b in zip(first["q"], second["q"])),
+            "msg": "ok",
+        }
+
+    resampled = []
+    for start, end in zip(anchors, anchors[1:]):
+        span_distance = cum[end] - cum[start]
+        if span_distance > 1e-9:
+            intervals = max(
+                1,
+                math.ceil(span_distance / max_step_deg),
+                round(span_distance / target_step),
+            )
+        else:
+            intervals = 1
+        for step in range(intervals):
+            if step == 0:
+                resampled.append(dict(entries[start]))
+                continue
+            resampled.append(point_at(cum[start] + span_distance * step / intervals))
+    resampled.append(dict(entries[anchors[-1]]))
+    return resampled
+
+
 def solve_adaptive_path(samples, solve, q_to_servo, initial_q,
                         max_joint_step_deg: float = IK_PATH_MAX_JOINT_STEP_DEG,
                         max_samples: int = IK_MAX_PATH_SAMPLES,
@@ -528,7 +590,7 @@ def solve_adaptive_path(samples, solve, q_to_servo, initial_q,
             q_ref = q
             servo = q_to_servo(q)
             if last_servo is not None:
-                max_jump = max(max_jump, max(abs(a - b) for a, b in zip(servo, last_servo)))
+                max_jump = max(max_jump, _max_joint_step_deg(servo, last_servo))
             last_servo = servo
             path.append({"p": point, "wp": waypoint, "ok": True, "q": q, "msg": "ok"})
 
@@ -536,14 +598,12 @@ def solve_adaptive_path(samples, solve, q_to_servo, initial_q,
         for index, (first, second) in enumerate(zip(path, path[1:])):
             if not first["ok"] or not second["ok"]:
                 continue
-            first_servo = q_to_servo(first["q"])
-            second_servo = q_to_servo(second["q"])
-            jump = max(abs(a - b) for a, b in zip(first_servo, second_servo))
+            jump = _max_joint_step_deg(q_to_servo(first["q"]), q_to_servo(second["q"]))
             if jump > max_joint_step_deg:
                 intervals_to_refine.append(index)
 
         if not intervals_to_refine:
-            return path, max_jump, False
+            break
         if pass_index == max_passes or len(refined_samples) >= max_samples:
             return path, max_jump, True
 
@@ -561,4 +621,20 @@ def solve_adaptive_path(samples, solve, q_to_servo, initial_q,
         if inserted == 0:
             return path, max_jump, True
         refined_samples = refined
+
+    if any(not entry["ok"] for entry in path):
+        return path, max_jump, False
+    smoothed = _uniform_step_entries(
+        path, q_to_servo, max_joint_step_deg, max(1, len(samples) - 1)
+    )
+    if len(smoothed) > max_samples:
+        return path, max_jump, True
+    max_jump = 0.0
+    last_servo = None
+    for entry in smoothed:
+        servo = q_to_servo(entry["q"])
+        if last_servo is not None:
+            max_jump = max(max_jump, _max_joint_step_deg(servo, last_servo))
+        last_servo = servo
+    return smoothed, max_jump, False
 

@@ -31,7 +31,7 @@
   "gripper_close_deg": 17.0,
   "baud": 115200,
   "dark_mode": false,
-  "viewer_mode": "embedded",
+  "viewer_mode": "external",
   "dry_run": false,
   "repeat": true,
   "protocol": "ASCII_UART_LF",
@@ -48,6 +48,8 @@
       0.0,
       0.0
     ],
+    "j1_calibration": null,
+    "tcp_calibration_samples": [],
     "tool_mm": [
       0.0,
       0.0,
@@ -55,9 +57,9 @@
     ],
     "level_deg": 0.0,
     "jog_step_mm": 10.0,
-    "path_step_mm": 100.0,
-    "speed_percent": 200,
-    "method": "Th\u1eb3ng (Linear)",
+    "path_step_mm": 22.0,
+    "speed_percent": 100,
+    "method": "Spline (Catmull-Rom)",
     "closed": true,
     "urdf": "C:\\Users\\doquolo\\Documents\\code\\rad_esp32\\urdf_radv1\\rad_v1\\urdf\\rad_v1.urdf",
     "pick_z_mm": 100.0,
@@ -65,6 +67,7 @@
   },
   "camera": {
     "frame_angle_deg": -3.2575334680658385,
+    "origin_px": null,
     "grip_clearance_mm": 10.0
   }
 }

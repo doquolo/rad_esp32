@@ -24,12 +24,14 @@ from camera import (
 )
 from dashboard import IK_2D_BOUNDARY_REFINE_M, RobotDashboard
 from invkin import (
+    IK_PATH_MAX_JOINT_STEP_DEG,
     ArmIK,
     average_tcp_calibration_corrections,
     default_geometry,
     j1_ik_to_servo_degrees,
     j1_servo_to_ik_degrees,
     parse_urdf_geometry,
+    sample_path,
     solve_adaptive_path,
     tool_xy_offset_correction,
     validate_tcp_calibration_samples,
@@ -63,6 +65,77 @@ class AdaptivePathTests(unittest.TestCase):
         self.assertEqual(len(path), 2)
         self.assertEqual(max_jump, 16.0)
         self.assertTrue(limit_reached)
+
+
+class PathSmoothingTests(unittest.TestCase):
+    @staticmethod
+    def _bounce_samples(step_mm: float):
+        example = Path(__file__).parent / "examples" / "bounce_path.json"
+        data = json.loads(example.read_text(encoding="utf-8"))
+        waypoints = [tuple(value / 1000.0 for value in point) for point in data["waypoints_mm"]]
+        return sample_path(
+            waypoints,
+            str(data["method"]).startswith("Spline"),
+            step_mm / 1000.0,
+            bool(data.get("closed", False)),
+        )
+
+    @staticmethod
+    def _solve(samples, ik):
+        return solve_adaptive_path(
+            samples,
+            ik.solve,
+            lambda q: [math.degrees(value) for value in q],
+            [0.0] * 4,
+        )
+
+    def test_resampling_equalizes_uneven_joint_steps(self):
+        def solve(point, _reference):
+            return [point[0], 0.0, 0.0, 0.0], "ok"
+
+        samples = [((0.0, 0.0, 0.0), 0), ((0.1, 0.0, 0.0), None), ((1.0, 0.0, 0.0), 1)]
+        path, _max_jump, limit_reached = solve_adaptive_path(
+            samples, solve, lambda q: q, [0.0] * 4, max_joint_step_deg=10.0
+        )
+
+        steps = [abs(second["q"][0] - first["q"][0]) for first, second in zip(path, path[1:])]
+        self.assertFalse(limit_reached)
+        self.assertEqual(len(steps), 2)
+        for step in steps:
+            self.assertAlmostEqual(step, 0.5, places=6)
+        self.assertEqual([entry["wp"] for entry in path], [0, None, 1])
+
+    def test_bounce_example_path_is_reachable_smooth_and_bounded(self):
+        ik = ArmIK(default_geometry())
+        path, max_jump, limit_reached = self._solve(self._bounce_samples(35.0), ik)
+
+        self.assertFalse(limit_reached)
+        self.assertTrue(all(entry["ok"] for entry in path))
+        self.assertLessEqual(max_jump, IK_PATH_MAX_JOINT_STEP_DEG)
+        self.assertEqual({entry["wp"] for entry in path if entry["wp"] is not None}, {0, 1, 2, 3, 4})
+
+        steps = []
+        previous = None
+        for entry in path:
+            servo = [math.degrees(value) for value in entry["q"]]
+            if previous is not None:
+                steps.append(max(abs(a - b) for a, b in zip(servo, previous)))
+            previous = servo
+        self.assertLess(max(steps) / min(steps), 1.5)
+
+        heights = [entry["p"][2] for entry in path]
+        peaks = sum(
+            1 for before, middle, after in zip(heights, heights[1:], heights[2:])
+            if middle > before and middle >= after
+        )
+        self.assertGreaterEqual(peaks, 2)
+
+    def test_finer_path_step_produces_more_commands(self):
+        ik = ArmIK(default_geometry())
+        coarse, _jump, _limited = self._solve(self._bounce_samples(35.0), ik)
+        fine, _jump, _limited = self._solve(self._bounce_samples(20.0), ik)
+
+        self.assertGreater(len(fine), len(coarse))
 
 
 class IKTopDownProjectionTests(unittest.TestCase):
