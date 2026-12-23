@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <meta name="theme-color" content="#0b1220" />
+  <title>RAD Arm · Accelerometer Joystick</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◆</span>
+      <div>
+        <h1>RAD Arm Joystick</h1>
+        <p>Smartphone accelerometer → inverse kinematics</p>
+      </div>
+    </div>
+    <div class="badges">
+      <span id="badge-link" class="badge off">UART: off</span>
+      <span id="badge-arm" class="badge off">Disarmed</span>
+      <span id="badge-enable" class="badge off">Idle</span>
+      <span id="badge-estop" class="badge off hidden">E-STOP</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Joystick column -->
+    <section class="card joystick-card">
+      <div class="card-head">
+        <h2>Joystick</h2>
+        <span id="source-label" class="muted">Waiting for motion sensor…</span>
+      </div>
+
+      <div class="stick-wrap">
+        <canvas id="stick" width="520" height="520" aria-label="Joystick visual"></canvas>
+        <div class="stick-readout">
+          <span>X <b id="read-x">0.00</b></span>
+          <span>Y <b id="read-y">0.00</b></span>
+          <span>Z <b id="read-z">0.00</b></span>
+        </div>
+      </div>
+
+      <div class="joy-actions">
+        <button id="btn-permission" class="btn primary hidden">Enable motion sensor</button>
+        <button id="btn-home" class="btn primary">Home</button>
+        <button id="btn-center" class="btn">Center tilt</button>
+        <label class="check"><input type="checkbox" id="invert-x" /> Invert forward</label>
+        <label class="check"><input type="checkbox" id="invert-y" /> Invert left/right</label>
+        <label class="check"><input type="checkbox" id="invert-z" /> Invert up/down</label>
+      </div>
+
+      <div id="motion-hint" class="motion-hint hidden"></div>
+
+      <button id="btn-enable" class="btn toggle big">Enable control</button>
+
+      <div class="z-row">
+        <span class="muted">Z (raise / lower) — twist phone, or buttons</span>
+        <div class="z-buttons">
+          <button id="btn-z-up" class="btn zbtn">▲ Up</button>
+          <button id="btn-z-down" class="btn zbtn">▼ Down</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Control + telemetry column -->
+    <section class="side">
+      <div id="teach-panel" class="card teach-hero">
+        <div class="card-head">
+          <h2>Teaching hand</h2>
+          <span class="pill">1:1 pose</span>
+        </div>
+        <p class="teach-tip">
+          Tilt <b>forward/back</b> → forward/back · tilt <b>left/right</b> → left/right ·
+          <b>twist</b> → up/down. Tap <em>Home</em> to set the neutral pose.
+        </p>
+        <label class="big-slider">
+          <span>Sensitivity <b id="sensitivity-val">80</b> mm</span>
+          <input type="range" id="sensitivity" min="10" max="250" step="5" value="80" />
+          <small>How far the tool moves at full tilt</small>
+        </label>
+        <label class="big-slider">
+          <span>Moving speed <b id="follow-speed-val">150</b> mm/s</span>
+          <input type="range" id="follow-speed" min="20" max="600" step="10" value="150" />
+          <small>How fast the arm follows your hand</small>
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Mode</h2></div>
+        <select id="mode-select" class="mode-select">
+          <option value="pose">Teach — 1:1 pose (home + mirror)</option>
+          <option value="velocity">Joystick — velocity</option>
+        </select>
+        <div id="velocity-controls" class="hidden">
+          <label class="slider">
+            <span>Speed <b id="speed-val">120</b> mm/s</span>
+            <input type="range" id="speed" min="20" max="400" step="10" value="120" />
+          </label>
+          <label class="slider">
+            <span>Deadzone <b id="deadzone-val">0.12</b></span>
+            <input type="range" id="deadzone" min="0" max="0.5" step="0.01" value="0.12" />
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Connection</h2></div>
+        <div class="row">
+          <select id="port-select"></select>
+          <button id="btn-refresh" class="btn ghost" title="Refresh ports">⟳</button>
+        </div>
+        <div class="row">
+          <button id="btn-connect" class="btn">Connect</button>
+          <button id="btn-arm" class="btn">Arm</button>
+          <button id="btn-reset" class="btn ghost">Reset E-stop</button>
+        </div>
+        <div id="conn-msg" class="muted small"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Telemetry</h2></div>
+        <div class="telemetry">
+          <div class="tele"><span>TCP mm</span><b id="tele-tcp">–</b></div>
+          <div class="tele"><span>J1–J4 °</span><b id="tele-servo">–</b></div>
+          <div class="tele"><span>Loop</span><b id="tele-loop">–</b></div>
+          <div class="tele"><span>Commands</span><b id="tele-cmd">0</b></div>
+        </div>
+        <div id="tele-error" class="error-line"></div>
+        <div id="tele-last" class="mono muted small"></div>
+      </div>
+
+      <button id="btn-estop" class="btn danger big">EMERGENCY STOP</button>
+    </section>
+  </main>
+
+  <footer class="footnote">
+    <b>Teach mode:</b> hold the phone neutral, tap <em>Home</em>, then tilt/rotate it — the arm
+    mirrors your hand relative to home and returns when you bring the phone back.
+    Tilt front/back = X, tilt left/right = Y, twist = Z. iOS needs an <em>https://</em> page for motion.
+    This software E-stop is not a replacement for the physical E-stop.
+  </footer>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

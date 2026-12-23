@@ -58,10 +58,10 @@
     "level_deg": 0.0,
     "jog_step_mm": 10.0,
     "path_step_mm": 22.0,
-    "speed_percent": 100,
+    "speed_percent": 40,
     "method": "Spline (Catmull-Rom)",
     "closed": true,
-    "urdf": "C:\\Users\\doquolo\\Documents\\code\\rad_esp32\\urdf_radv1\\rad_v1\\urdf\\rad_v1.urdf",
+    "urdf": "/home/nocnoc/Documents/rad_esp32/urdf_radv1/rad_v1/urdf/rad_v1.urdf",
     "pick_z_mm": 100.0,
     "hand_trim_deg": 7.03125
   },
