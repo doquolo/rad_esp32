@@ -16,7 +16,10 @@ import cv2 as cv
 from camera import (
     RobotCameraPicker,
     RectifiedCameraFeed,
+    detect_robot_body_seam_angle,
     encode_rgb_ppm,
+    rectified_pixel_to_robot_mm,
+    validate_camera_origin_px,
 )
 from comm import SerialLink, list_ports
 from common import (
@@ -46,18 +49,36 @@ from invkin import (
     IK_PATH_MAX_JOINT_STEP_DEG,
     IK_JOINT_LABELS,
     IK_JUMP_CONFIRM_DEG,
+    J1_CALIBRATION_SERVO_ANGLES,
     ArmIK,
+    TcpCalibrationSample,
+    average_tcp_calibration_corrections,
+    j1_ik_to_servo_degrees,
+    j1_servo_to_ik_degrees,
     parse_urdf_geometry,
     sample_path,
     solve_adaptive_path,
     sine_wave_instructions,
+    tool_xy_offset_correction,
     default_geometry,
+    validate_tcp_calibration_samples,
+    validate_j1_calibration,
 )
 from viewer import PyBulletViewer
 
 IK_2D_BOUNDARY_STEP_M = 0.006
 IK_2D_BOUNDARY_REFINE_M = 0.0005
 IK_2D_BOUNDARY_MAX_CELLS = 100
+J1_CALIBRATION_SPEED_PERCENT = 10
+J1_CALIBRATION_SETTLE_SECONDS = 3.0
+J1_CALIBRATION_SAMPLE_COUNT = 5
+J1_CALIBRATION_SAMPLE_INTERVAL_S = 0.15
+J1_CALIBRATION_SAMPLE_TIMEOUT_S = 15.0
+J1_CALIBRATION_STABILITY_DEG = 2.0
+J1_CALIBRATION_REACH_STEP_M = 0.001
+TCP_CALIBRATION_MIN_SAMPLES = 3
+TCP_CALIBRATION_MAX_SAMPLES = 5
+TCP_CALIBRATION_MIN_POSE_CHANGE_DEG = 8.0
 
 
 class RobotDashboard:
@@ -71,13 +92,21 @@ class RobotDashboard:
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.camera_feed = RectifiedCameraFeed()
         self.camera_picker = RobotCameraPicker()
+        self._camera_origin_load_error: str | None = None
+        self._camera_grip_clearance_load_error: str | None = None
+        self._camera_grip_sequence_active = False
         self._camera_calibrating = False
-        self._camera_calibrating_frame = False
+        self._camera_calibrating_tcp = False
+        self._camera_tcp_calibration_samples: list[TcpCalibrationSample] = []
+        self._camera_j1_calibration_active = False
+        self._camera_j1_cancel_event: threading.Event | None = None
+        self._camera_j1_original_frame_angle = 0.0
+        self._camera_j1_original_calibration: list[tuple[float, float]] | None = None
         self._camera_image_region: tuple[float, float, int, int, int, int] | None = None
         self._camera_progress_active = False
         self.camera_feed_status_var = tk.StringVar(value="Camera stopped.")
         self.camera_action_status_var = tk.StringVar(
-            value="Start the camera, mark the J1 origin, then calibrate the J1=0 frame."
+            value="Mark the J1 origin, then run the automatic seam-based J1 calibration."
         )
         self.serial_link = SerialLink(self.events.put)
         self.viewer = PyBulletViewer(self._ik_add_3d_point)
@@ -90,6 +119,9 @@ class RobotDashboard:
         self.gripper_open_deg = DEFAULT_GRIPPER_OPEN_DEG
         self.gripper_close_deg = DEFAULT_GRIPPER_CLOSE_DEG
         self.gripper_level_var = tk.DoubleVar(value=0.0)  # 0 = open/release, 100 = close command
+        self.camera_grip_mode_var = tk.BooleanVar(value=False)
+        self.grip_clearance_mm = 10.0
+        self.grip_clearance_var = tk.StringVar(value="10")
         self.gripper_open_var = tk.DoubleVar(value=self.gripper_open_deg)
         self.gripper_close_var = tk.DoubleVar(value=self.gripper_close_deg)
         self.gripper_angle_var = tk.StringVar(value=f"{self.gripper_open_deg:.1f}°")
@@ -101,6 +133,7 @@ class RobotDashboard:
         self.hardware_armed = False
         self.current_file: str | None = None
         self.dry_run_var = tk.BooleanVar(value=False)  # safe default: no hardware writes
+        self.dry_run_var.trace_add("write", self._camera_dry_run_changed)
         self.repeat_var = tk.BooleanVar(value=False)
         self.dark_mode_var = tk.BooleanVar(value=False)
         self.port_var = tk.StringVar()
@@ -146,6 +179,25 @@ class RobotDashboard:
                 self.camera_picker.frame_angle_rad = math.radians(
                     angle_deg if math.isfinite(angle_deg) else 0.0
                 )
+                saved_origin = camera_cfg.get("origin_px")
+                if saved_origin is not None:
+                    try:
+                        self.camera_picker.origin = validate_camera_origin_px(saved_origin)
+                    except ValueError as exc:
+                        self._camera_origin_load_error = (
+                            f"Saved J1 camera origin is invalid: {exc}"
+                        )
+                try:
+                    clearance = float(camera_cfg.get("grip_clearance_mm", 10.0))
+                    if not math.isfinite(clearance) or not 1.0 <= clearance <= 100.0:
+                        raise ValueError
+                    self.grip_clearance_mm = clearance
+                    self.grip_clearance_var.set(f"{clearance:g}")
+                except (TypeError, ValueError):
+                    self._camera_grip_clearance_load_error = (
+                        "Saved grip clearance is invalid; using 10 mm."
+                    )
+                    self.grip_clearance_var.set("10")
             viewer_mode = cfg.get("viewer_mode", "embedded")
             self.viewer_mode_var.set(viewer_mode if viewer_mode in ("embedded", "external") else "embedded")
             if self.min_deg >= self.max_deg or self.gripper_min_deg >= self.gripper_max_deg:
@@ -198,7 +250,9 @@ class RobotDashboard:
             "protocol": "ASCII_UART_LF",
             "ik": self._ik_config_dict(),
             "camera": {
-                "frame_angle_deg": math.degrees(self.camera_picker.frame_angle_rad)
+                "frame_angle_deg": math.degrees(self.camera_picker.frame_angle_rad),
+                "origin_px": self.camera_picker.origin,
+                "grip_clearance_mm": self.grip_clearance_mm,
             },
         }
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -335,7 +389,7 @@ class RobotDashboard:
 
     def _build_camera_tab(self, tab: ttk.Frame) -> None:
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=1)
+        tab.rowconfigure(2, weight=1)
         controls = ttk.Frame(tab)
         controls.grid(row=0, column=0, sticky="ew", pady=(0, 5))
         self.camera_start_btn = ttk.Button(controls, text="Start camera", command=self._camera_start)
@@ -348,10 +402,17 @@ class RobotDashboard:
             controls, text="Calibrate J1 origin", command=self._camera_calibrate_origin
         )
         self.camera_calibrate_btn.pack(side="left", padx=4)
-        self.camera_calibrate_frame_btn = ttk.Button(
-            controls, text="Calibrate J1 frame", command=self._camera_calibrate_frame
+        self.camera_calibrate_j1_btn = ttk.Button(
+            controls, text="Auto-calibrate J1", command=self._camera_calibrate_j1_range
         )
-        self.camera_calibrate_frame_btn.pack(side="left", padx=4)
+        self.camera_calibrate_j1_btn.pack(side="left", padx=4)
+        self.camera_calibrate_tcp_btn = ttk.Button(
+            controls, text="TCP align", command=self._camera_calibrate_tcp
+        )
+        self.camera_calibrate_tcp_btn.pack(side="left", padx=4)
+        ttk.Button(
+            controls, text="Clear J1 calibration", command=self._camera_clear_j1_calibration
+        ).pack(side="left", padx=4)
         ttk.Button(controls, text="Clear target", command=self._camera_clear_target).pack(
             side="left", padx=4
         )
@@ -367,24 +428,76 @@ class RobotDashboard:
             increment=10, width=6, textvariable=self.ik_speed_var
         ).pack(side="left")
 
+        grip_controls = ttk.LabelFrame(tab, text="J5 Grip", padding=(5, 3))
+        grip_controls.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        self.camera_grip_open_btn = ttk.Button(
+            grip_controls,
+            text="OPEN",
+            command=lambda: self._set_gripper_level(0, send=True),
+        )
+        self.camera_grip_open_btn.pack(side="left", padx=3)
+        self.camera_grip_close_btn = ttk.Button(
+            grip_controls,
+            text="CLOSE",
+            command=lambda: self._set_gripper_level(100, send=True),
+        )
+        self.camera_grip_close_btn.pack(side="left", padx=3)
+        ttk.Checkbutton(
+            grip_controls,
+            text="Grip mode",
+            variable=self.camera_grip_mode_var,
+        ).pack(side="left", padx=8)
+        ttk.Label(grip_controls, text="Clearance +mm").pack(side="left", padx=(8, 3))
+        self.grip_clearance_spinbox = ttk.Spinbox(
+            grip_controls,
+            from_=1,
+            to=100,
+            increment=1,
+            width=5,
+            textvariable=self.grip_clearance_var,
+        )
+        self.grip_clearance_spinbox.pack(side="left")
+        self.grip_clearance_spinbox.bind(
+            "<FocusOut>", self._camera_commit_grip_clearance
+        )
+        self.grip_clearance_spinbox.bind(
+            "<Return>", self._camera_commit_grip_clearance_enter
+        )
+        ttk.Button(
+            grip_controls, text="⚙ Grip settings", command=self.open_gripper_settings
+        ).pack(side="left", padx=(8, 3))
+        ttk.Label(
+            grip_controls,
+            text="Close angle sets the grip position; force is not measured.",
+            foreground="#667085",
+        ).pack(side="left", padx=8)
+
         status = ttk.Frame(tab)
-        status.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        status.grid(row=3, column=0, sticky="ew", pady=(4, 0))
         ttk.Label(status, textvariable=self.camera_feed_status_var).pack(anchor="w")
         self.camera_progress = ttk.Progressbar(
             status, mode="indeterminate", length=110, maximum=100
         )
         self.camera_progress.pack(side="right", padx=4)
         self.camera_progress.pack_forget()
+        self.camera_tcp_finish_btn = ttk.Button(
+            status,
+            text=f"Finish TCP (0/{TCP_CALIBRATION_MAX_SAMPLES})",
+            command=self._camera_finish_tcp_calibration,
+            state="disabled",
+        )
+        self.camera_tcp_finish_btn.pack(side="right", padx=4)
         ttk.Label(status, textvariable=self.camera_action_status_var, foreground="#175cd3").pack(anchor="w")
 
         self.camera_canvas = tk.Canvas(
             tab, highlightthickness=0, background="#101828", cursor="crosshair"
         )
-        self.camera_canvas.grid(row=1, column=0, sticky="nsew")
+        self.camera_canvas.grid(row=2, column=0, sticky="nsew")
         self.camera_canvas.bind("<Configure>", self._camera_canvas_configured)
         self.camera_canvas.bind("<Button-1>", self._camera_canvas_pick)
         self.camera_canvas.bind("<Button-3>", self._camera_canvas_pick)
         self.camera_canvas.bind("<Return>", self._ik_2d_return)
+        self._camera_update_gripper_buttons()
 
     def open_settings(self) -> None:
         win = getattr(self, "settings_win", None)
@@ -408,6 +521,8 @@ class RobotDashboard:
         tabs.add(limits, text="Robot limits")
         tabs.add(ik_settings, text="IK")
         tabs.add(appearance, text="Appearance")
+        self.settings_notebook = tabs
+        self.settings_limits_tab = limits
 
         ttk.Label(general, text="Serial baud rate").grid(row=0, column=0, sticky="w", pady=5)
         ttk.Entry(general, textvariable=self.baud_var, width=12).grid(row=0, column=1, sticky="w", padx=8)
@@ -428,14 +543,17 @@ class RobotDashboard:
         labels = (
             ("min_deg", "J1–J4 minimum (°)"), ("max_deg", "J1–J4 maximum (°)"),
             ("gripper_min_deg", "J5 minimum (°)"), ("gripper_max_deg", "J5 maximum (°)"),
-            ("gripper_open_deg", "J5 open angle (°)"), ("gripper_close_deg", "J5 close angle (°)")
+            ("gripper_open_deg", "J5 open angle (°)"), ("gripper_close_deg", "J5 close angle (°)"),
         )
         for row, (key, label) in enumerate(labels):
             ttk.Label(limits, text=label).grid(row=row, column=0, sticky="w", pady=4)
             ttk.Entry(limits, textvariable=self.settings_limit_vars[key], width=12).grid(
                 row=row, column=1, sticky="w", padx=8
             )
-        ttk.Label(limits, text="Configure conservative values appropriate for the physical arm.",
+        ttk.Label(
+            limits,
+            text="Configure conservative values appropriate for the physical arm. "
+            "J5 close angle sets grip position; hobby servos do not measure gripping force.",
                   wraplength=500).grid(row=len(labels), column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         ttk.Label(ik_settings, text="Path sample spacing (mm)").grid(row=0, column=0, sticky="w", pady=5)
@@ -481,7 +599,16 @@ class RobotDashboard:
         ttk.Button(actions, text="Apply", command=self._apply_settings).pack(side="right", padx=(4, 0))
         ttk.Button(actions, text="Close", command=win.destroy).pack(side="right")
 
+    def open_gripper_settings(self) -> None:
+        self.open_settings()
+        self.settings_notebook.select(self.settings_limits_tab)
+
     def _apply_settings(self) -> None:
+        if self._camera_j1_calibration_active or self._camera_calibrating_tcp:
+            messagebox.showwarning(
+                "Settings", "Finish camera calibration before changing settings."
+            )
+            return
         if self.cycle_thread and self.cycle_thread.is_alive():
             messagebox.showwarning("Settings", "Stop the active cycle before changing robot limits or viewer mode.")
             return
@@ -681,11 +808,36 @@ class RobotDashboard:
         self.camera_calibrate_btn.configure(
             state="normal" if camera_live else "disabled"
         )
-        self.camera_calibrate_frame_btn.configure(
-            state="normal" if camera_live else "disabled"
+        self.camera_calibrate_j1_btn.configure(
+            text="Abort calibration" if self._camera_j1_calibration_active else "Auto-calibrate J1",
+            state="normal" if camera_live or self._camera_j1_calibration_active else "disabled",
         )
         self.camera_move_btn.configure(
-            state="normal" if camera_live and self.camera_picker.selected is not None else "disabled"
+            state=(
+                "normal"
+                if camera_live and self.camera_picker.selected is not None
+                and not self._camera_calibrating_tcp
+                else "disabled"
+            )
+        )
+        self.camera_calibrate_tcp_btn.configure(
+            text="Cancel TCP" if self._camera_calibrating_tcp else "TCP align",
+            state=(
+                "normal"
+                if self._camera_calibrating_tcp
+                or camera_live and not self._camera_j1_calibration_active
+                else "disabled"
+            ),
+        )
+        sample_count = len(self._camera_tcp_calibration_samples)
+        self.camera_tcp_finish_btn.configure(
+            text=f"Finish TCP ({sample_count}/{TCP_CALIBRATION_MAX_SAMPLES})",
+            state=(
+                "normal"
+                if self._camera_calibrating_tcp
+                and sample_count >= TCP_CALIBRATION_MIN_SAMPLES
+                else "disabled"
+            ),
         )
         if width < 2 or height < 2:
             return
@@ -744,52 +896,538 @@ class RobotDashboard:
             self.camera_feed_status_var.set(f"Camera could not start: {exc}")
 
     def _camera_stop(self) -> None:
+        if self._camera_calibrating_tcp:
+            self._camera_cancel_tcp_calibration("TCP calibration cancelled because the camera stopped.")
+        if self._camera_j1_cancel_event is not None:
+            self._camera_j1_cancel_event.set()
         self.camera_feed.stop()
         self.camera_feed_status_var.set("Stopping camera…")
 
     def _camera_calibrate_origin(self) -> None:
-        self._camera_calibrating_frame = False
-        self.camera_calibrate_frame_btn.configure(text="Calibrate J1 frame")
+        if self._camera_j1_calibration_active:
+            self.camera_action_status_var.set(
+                "Cannot change the J1 origin while automatic calibration is running."
+            )
+            return
+        if self._camera_calibrating_tcp:
+            self._camera_cancel_tcp_calibration(
+                "TCP calibration cancelled because the J1 origin is being changed."
+            )
         self._camera_calibrating = True
         self.camera_calibrate_btn.configure(text="Click J1 origin in feed…")
         self.camera_action_status_var.set(
-            "Click the J1 rotation axis, then calibrate the frame with the robot at J1=0°."
+            "Click the J1 rotation axis before starting automatic calibration."
         )
 
-    def _camera_calibrate_frame(self) -> None:
-        if self.camera_picker.origin is None:
-            self.camera_action_status_var.set("Mark the J1 origin before calibrating the frame.")
+    def _camera_calibrate_tcp(self) -> None:
+        if self._camera_calibrating_tcp:
+            self._camera_cancel_tcp_calibration("TCP calibration cancelled; previous calibration kept.")
             return
-        self._camera_calibrating = False
-        self._camera_calibrating_frame = True
-        self.camera_calibrate_btn.configure(text="Calibrate J1 origin")
-        self.camera_calibrate_frame_btn.configure(text="Click J1=0° axis…")
+        if self._camera_j1_calibration_active:
+            self.camera_action_status_var.set(
+                "Wait for automatic J1 calibration to finish before calibrating the TCP."
+            )
+            return
+        if not self.camera_feed.connected or self.camera_picker.origin is None:
+            self.camera_action_status_var.set(
+                "Start the camera and mark the J1 origin before calibrating the TCP."
+            )
+            return
+        if self.dry_run_var.get() or not self.serial_link.connected:
+            self.camera_action_status_var.set(
+                "Disable dry run and connect the ESP32 to collect TCP calibration samples."
+            )
+            return
+        if not self.hardware_armed or self.emergency_latched:
+            self.camera_action_status_var.set(
+                "Arm the servos and clear E-stop before collecting TCP calibration samples."
+            )
+            return
+        if self.cycle_thread is not None and self.cycle_thread.is_alive():
+            self.camera_action_status_var.set(
+                "Stop the program cycle before calibrating the TCP."
+            )
+            return
+        self._camera_tcp_calibration_samples.clear()
+        self._camera_calibrating_tcp = True
         self.camera_action_status_var.set(
-            "Set the robot to J1=0°. Click a point at least 40 mm along the robot's forward axis."
+            "Capture 3–5 samples: move to a different safe pose, let the robot stop, then click the physical TCP."
         )
+        self.camera_canvas.focus_set()
+        self._render_camera_frame()
 
-    def _camera_apply_frame_calibration(self, x: int, y: int) -> None:
+    def _camera_cancel_tcp_calibration(self, status: str) -> None:
+        self._camera_calibrating_tcp = False
+        self._camera_tcp_calibration_samples.clear()
+        self.camera_action_status_var.set(status)
+        self._render_camera_frame()
+
+    def _camera_capture_tcp_point(self, x: int, y: int) -> None:
+        if (
+            not self.camera_feed.connected
+            or not self.serial_link.connected
+            or self.dry_run_var.get()
+            or not self.hardware_armed
+            or self.emergency_latched
+            or (
+                self.cycle_thread is not None
+                and self.cycle_thread.is_alive()
+            )
+        ):
+            self._camera_cancel_tcp_calibration(
+                "TCP calibration cancelled because the camera or robot is no longer in a valid state."
+            )
+            return
+        if len(self._camera_tcp_calibration_samples) >= TCP_CALIBRATION_MAX_SAMPLES:
+            self.camera_action_status_var.set(
+                "Five samples captured. Finish TCP calibration or cancel it."
+            )
+            return
         origin = self.camera_picker.origin
         if origin is None:
-            self.camera_action_status_var.set("Mark the J1 origin before calibrating the frame.")
+            self.camera_action_status_var.set("Mark the J1 origin before calibrating the TCP.")
             return
-        frame_angle = self.camera_picker.calibrate_frame_axis(x, y)
-        if frame_angle is None:
-            self.camera_action_status_var.set(
-                "Choose a point at least 40 mm from J1 along the J1=0° axis."
+
+        q = self._ik_current_q()
+        servo_angles = self._ik_current_servo()
+        for sample in self._camera_tcp_calibration_samples:
+            pose_difference = max(
+                abs(current - previous)
+                for current, previous in zip(servo_angles, sample["servo_angles_deg"])
             )
+            if pose_difference < TCP_CALIBRATION_MIN_POSE_CHANGE_DEG:
+                self.camera_action_status_var.set(
+                    f"Move at least {TCP_CALIBRATION_MIN_POSE_CHANGE_DEG:g}° from every captured pose before the next sample."
+                )
+                return
+
+        predicted = self.ik.tool_point(q)
+        measured_xy_mm = rectified_pixel_to_robot_mm(
+            x, y, origin, self.camera_picker.frame_angle_rad
+        )
+        try:
+            forward_delta, left_delta = tool_xy_offset_correction(
+                q[0],
+                self.ik.hand_pitch(q),
+                self.ik_geom.s1,
+                (predicted[0], predicted[1]),
+                (measured_xy_mm[0] / 1000, measured_xy_mm[1] / 1000),
+            )
+        except ValueError as exc:
+            self.camera_action_status_var.set(f"TCP calibration rejected: {exc}")
+            return
+
+        if max(abs(forward_delta), abs(left_delta)) > 0.1:
+            self.camera_action_status_var.set(
+                "TCP correction is too large; verify the J1 origin, camera frame, and clicked point."
+            )
+            return
+
+        self._camera_tcp_calibration_samples.append({
+            "servo_angles_deg": servo_angles,
+            "q1_deg": math.degrees(q[0]),
+            "hand_pitch_deg": math.degrees(self.ik.hand_pitch(q)),
+            "predicted_x_mm": predicted[0] * 1000,
+            "predicted_y_mm": predicted[1] * 1000,
+            "measured_x_mm": measured_xy_mm[0],
+            "measured_y_mm": measured_xy_mm[1],
+            "correction_forward_mm": forward_delta * 1000,
+            "correction_left_mm": left_delta * 1000,
+        })
+        sample_count = len(self._camera_tcp_calibration_samples)
+        self.camera_action_status_var.set(
+            f"Captured TCP sample {sample_count}/{TCP_CALIBRATION_MAX_SAMPLES}. "
+            "Move to another distinct safe pose and click the TCP again; finish after at least three."
+        )
+        self._render_camera_frame()
+
+    def _camera_finish_tcp_calibration(self) -> None:
+        if not self._camera_calibrating_tcp:
+            return
+        if len(self._camera_tcp_calibration_samples) < TCP_CALIBRATION_MIN_SAMPLES:
+            self.camera_action_status_var.set(
+                f"Capture at least {TCP_CALIBRATION_MIN_SAMPLES} distinct poses before finishing."
+            )
+            return
+        try:
+            samples = validate_tcp_calibration_samples(
+                self._camera_tcp_calibration_samples
+            )
+        except ValueError as exc:
+            self.camera_action_status_var.set(f"TCP calibration data rejected: {exc}")
+            return
+        try:
+            tool_values = [float(var.get()) for var in self.ik_tool_vars]
+        except ValueError:
+            self.camera_action_status_var.set("IK tool offsets must be valid numbers.")
+            return
+
+        forward_mean, left_mean, rms_spread = average_tcp_calibration_corrections(samples)
+        new_tool_values = [
+            tool_values[0] + forward_mean,
+            tool_values[1],
+            tool_values[2] + left_mean,
+        ]
+        if any(not -300 <= value <= 300 for value in new_tool_values):
+            self.camera_action_status_var.set(
+                "Averaged TCP offset exceeds the IK tool limits; capture fresh samples."
+            )
+            return
+        if not messagebox.askyesno(
+            "Apply TCP calibration",
+            f"Average {len(samples)} TCP samples and apply correction: "
+            f"forward {forward_mean:+.1f} mm, left {left_mean:+.1f} mm "
+            f"(sample RMS spread {rms_spread:.1f} mm)? This updates the TCP marker and IK movement model. "
+            "The camera XY mapping is calibrated to the workspace plane and does not compensate "
+            "for height-dependent perspective.",
+            parent=self.camera_tab,
+        ):
+            return
+
+        old_values = [var.get() for var in self.ik_tool_vars]
+        old_samples = self.tcp_calibration_samples
+        self.tcp_calibration_samples = samples
+        for var, value in zip(self.ik_tool_vars, new_tool_values):
+            var.set(f"{value:g}")
+        if not self._ik_apply_settings(save=False, quiet=True):
+            self.tcp_calibration_samples = old_samples
+            for var, value in zip(self.ik_tool_vars, old_values):
+                var.set(value)
+            self._ik_apply_settings(save=False, quiet=True)
+            self.camera_action_status_var.set("Could not apply the TCP tool-point correction.")
             return
         try:
             self._save_config()
         except OSError as exc:
-            self.camera_action_status_var.set(
-                f"Frame angle applied, but could not save it: {exc}"
-            )
+            self.tcp_calibration_samples = old_samples
+            for var, value in zip(self.ik_tool_vars, old_values):
+                var.set(value)
+            self._ik_apply_settings(save=False, quiet=True)
+            self.camera_action_status_var.set(f"Could not save TCP calibration: {exc}")
             return
+        self._camera_calibrating_tcp = False
+        self._camera_tcp_calibration_samples.clear()
         self.camera_action_status_var.set(
-            f"Camera frame aligned to J1=0° ({math.degrees(frame_angle):+.2f}° rotation)."
+            f"TCP aligned from {len(samples)} samples. Average tool offset: "
+            f"{forward_mean:+.1f} mm forward, {left_mean:+.1f} mm left "
+            f"(RMS spread {rms_spread:.1f} mm); saved."
         )
         self._render_camera_frame()
+
+    def _camera_calibrate_j1_range(self) -> None:
+        if self._camera_j1_calibration_active:
+            if self._camera_j1_cancel_event is not None:
+                self._camera_j1_cancel_event.set()
+            self.camera_action_status_var.set(
+                "Aborting calibration and stopping the active move…"
+            )
+            return
+        if self._camera_calibrating_tcp:
+            self.camera_action_status_var.set(
+                "Finish or cancel TCP calibration before starting J1 calibration."
+            )
+            return
+        if self.camera_picker.origin is None:
+            self.camera_action_status_var.set("Mark the J1 origin before calibrating its range.")
+            return
+        if (
+            self.min_deg > J1_CALIBRATION_SERVO_ANGLES[0]
+            or self.max_deg < J1_CALIBRATION_SERVO_ANGLES[-1]
+        ):
+            self.camera_action_status_var.set(
+                "J1 servo limits must include -90° and +90° for this calibration."
+            )
+            return
+        if not self.camera_feed.connected:
+            self.camera_action_status_var.set("Start the camera and wait for a live workspace feed.")
+            return
+        if self.dry_run_var.get():
+            self.camera_action_status_var.set("Disable dry run before moving the robot to calibrate.")
+            return
+        if not self.serial_link.connected:
+            self.camera_action_status_var.set("Connect the ESP32 before calibrating J1.")
+            return
+        if not self.hardware_armed or self.emergency_latched:
+            self.camera_action_status_var.set("Arm the servos and clear E-stop before calibrating.")
+            return
+        if self.cycle_thread is not None and self.cycle_thread.is_alive():
+            self.camera_action_status_var.set("Stop the active program cycle before calibrating.")
+            return
+
+        current_servo = self._ik_current_servo()
+        target_servo, radial_distance = self._camera_furthest_calibration_pose(
+            current_servo
+        )
+        if target_servo is None:
+            self.camera_action_status_var.set(
+                "Could not find an IK-valid Z=100 mm pose inside the configured servo limits."
+            )
+            return
+
+        confirmed = messagebox.askyesno(
+            "Automatic J1 calibration",
+            f"This sequence will move the arm to Z=100 mm, extending to about "
+            f"{radial_distance * 1000:.0f} mm from the J1 axis (the furthest IK-valid "
+            "pose found), "
+            "then sweep J1 through -90°, -45°, 0°, 45°, and 90° at 10% speed. "
+            "Keep the workspace clear and be ready to use the physical E-stop. "
+            "After each controller ACK, the app waits 3 seconds and checks seam stability; "
+            "servo hardware position is not independently measured. Continue?",
+            parent=self.camera_tab,
+        )
+        if not confirmed:
+            self.camera_action_status_var.set("Automatic J1 calibration cancelled.")
+            return
+
+        self._camera_calibrating = False
+        self._camera_j1_calibration_active = True
+        self._camera_j1_cancel_event = threading.Event()
+        self._camera_j1_original_frame_angle = self.camera_picker.frame_angle_rad
+        self._camera_j1_original_calibration = copy.deepcopy(self.j1_calibration)
+        self.camera_calibrate_btn.configure(state="disabled", text="Calibrating…")
+        self.camera_calibrate_j1_btn.configure(text="Abort calibration", state="normal")
+        self.camera_action_status_var.set(
+            "Moving to Z=100 mm, then detecting the body seam through the J1 sweep…"
+        )
+        worker = threading.Thread(
+            target=self._camera_j1_calibration_worker,
+            args=(target_servo, self.camera_picker.origin, self._camera_j1_cancel_event),
+            daemon=True,
+            name="camera-j1-calibration",
+        )
+        worker.start()
+
+    def _camera_furthest_calibration_pose(
+        self, current_servo: list[float]
+    ) -> tuple[list[float] | None, float]:
+        origin_x, origin_y, _origin_z = self.ik.origin
+        q_ref = self._ik_servo_to_q(current_servo)
+        max_radius = self.ik.reach()
+        steps = math.ceil(max_radius / J1_CALIBRATION_REACH_STEP_M)
+        for step in range(steps + 1):
+            radius = max_radius - step * J1_CALIBRATION_REACH_STEP_M
+            if radius <= 0:
+                break
+            target = (origin_x + radius, origin_y, 0.1)
+            q, _message = self.ik.solve(target, q_ref)
+            if q is None:
+                continue
+            servo = self._ik_q_to_servo(q)
+            if all(self.min_deg <= angle <= self.max_deg for angle in servo):
+                return servo, radius
+        return None, 0.0
+
+    def _camera_dry_run_changed(self, *_args) -> None:
+        if self.dry_run_var.get() and self._camera_j1_cancel_event is not None:
+            self._camera_j1_cancel_event.set()
+        if self._camera_calibrating_tcp:
+            self._camera_cancel_tcp_calibration(
+                "TCP calibration cancelled because dry-run mode changed."
+            )
+
+    def _camera_j1_check_safety(self, cancel_event: threading.Event) -> None:
+        if cancel_event.is_set():
+            raise InterruptedError("Automatic J1 calibration was cancelled.")
+        if self.emergency_latched:
+            raise InterruptedError("E-stop was triggered during J1 calibration.")
+        if not self.hardware_armed:
+            raise InterruptedError("Servos were disarmed during J1 calibration.")
+        if not self.serial_link.connected:
+            raise RuntimeError("UART disconnected during J1 calibration.")
+        if not self.camera_feed.connected:
+            raise RuntimeError("Camera feed stopped during J1 calibration.")
+        if self.cycle_thread is not None and self.cycle_thread.is_alive():
+            raise InterruptedError("A program cycle started during J1 calibration.")
+
+    def _camera_j1_wait(self, seconds: float, cancel_event: threading.Event) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self._camera_j1_check_safety(cancel_event)
+            cancel_event.wait(min(0.1, deadline - time.monotonic()))
+
+    def _camera_j1_move(
+        self, servo: list[float], cancel_event: threading.Event
+    ) -> None:
+        self._camera_j1_check_safety(cancel_event)
+        command = self._ik_move_command(servo, J1_CALIBRATION_SPEED_PERCENT)
+        timeout = max(ACK_TIMEOUT_S, 3.0 * 100 / J1_CALIBRATION_SPEED_PERCENT)
+        self.serial_link.send_and_wait_ack(command, timeout, cancel_event)
+        angles = {index + 1: value for index, value in enumerate(servo)}
+        self.events.put(("sim", json.dumps(angles)))
+        self._camera_j1_wait(J1_CALIBRATION_SETTLE_SECONDS, cancel_event)
+
+    def _camera_j1_wait_for_seam(
+        self,
+        origin: tuple[float, float],
+        cancel_event: threading.Event,
+        previous_angle: float | None = None,
+        minimum_change_deg: float = 0.0,
+    ) -> float:
+        deadline = time.monotonic() + J1_CALIBRATION_SAMPLE_TIMEOUT_S
+        samples: list[float] = []
+        last_sample_at = 0.0
+        while time.monotonic() < deadline:
+            self._camera_j1_check_safety(cancel_event)
+            frame, _status, active = self.camera_feed.snapshot()
+            angle = (
+                detect_robot_body_seam_angle(frame, origin)
+                if frame is not None and active
+                else None
+            )
+            now = time.monotonic()
+            if angle is None or (
+                previous_angle is not None
+                and abs(math.degrees(math.atan2(
+                    math.sin(angle - previous_angle), math.cos(angle - previous_angle)
+                ))) < minimum_change_deg
+            ):
+                samples.clear()
+            elif now - last_sample_at >= J1_CALIBRATION_SAMPLE_INTERVAL_S:
+                samples.append(angle)
+                last_sample_at = now
+                if len(samples) > J1_CALIBRATION_SAMPLE_COUNT:
+                    samples.pop(0)
+                if len(samples) == J1_CALIBRATION_SAMPLE_COUNT:
+                    offsets = [
+                        math.degrees(math.atan2(
+                            math.sin(sample - samples[0]), math.cos(sample - samples[0])
+                        ))
+                        for sample in samples
+                    ]
+                    if max(offsets) - min(offsets) <= J1_CALIBRATION_STABILITY_DEG:
+                        mean_sin = sum(math.sin(sample) for sample in samples)
+                        mean_cos = sum(math.cos(sample) for sample in samples)
+                        return math.atan2(mean_sin, mean_cos)
+            cancel_event.wait(0.05)
+        raise TimeoutError("Could not detect a stable robot body seam within 15 seconds.")
+
+    def _camera_j1_calibration_worker(
+        self,
+        target_servo: list[float],
+        origin: tuple[float, float],
+        cancel_event: threading.Event,
+    ) -> None:
+        try:
+            self._camera_j1_move(target_servo, cancel_event)
+            zero_start_angle = self._camera_j1_wait_for_seam(origin, cancel_event)
+            previous_servo_angle = 0.0
+            raw_samples: list[tuple[float, float]] = []
+            zero_angle = zero_start_angle
+            for servo_angle in J1_CALIBRATION_SERVO_ANGLES:
+                self._camera_j1_check_safety(cancel_event)
+                target = list(target_servo)
+                target[0] = servo_angle
+                self._camera_j1_move(target, cancel_event)
+                expected_change = abs(servo_angle - previous_servo_angle)
+                raw_angle = self._camera_j1_wait_for_seam(
+                    origin,
+                    cancel_event,
+                    previous_angle=zero_start_angle if previous_servo_angle == 0 else previous_raw_angle,
+                    minimum_change_deg=min(20.0, expected_change * 0.2),
+                )
+                if servo_angle == 0:
+                    zero_angle = raw_angle
+                raw_samples.append((servo_angle, raw_angle))
+                previous_servo_angle = servo_angle
+                previous_raw_angle = raw_angle
+
+            samples = []
+            for servo_angle, raw_angle in raw_samples:
+                delta = math.atan2(
+                    math.sin(raw_angle - zero_angle), math.cos(raw_angle - zero_angle)
+                )
+                samples.append((servo_angle, self.ik_geom.s1 * math.degrees(delta)))
+            calibration = validate_j1_calibration(samples)
+            self.events.put((
+                "camera_calibration_done",
+                json.dumps({"calibration": calibration, "zero_heading": zero_angle}),
+            ))
+        except InterruptedError as exc:
+            if self.serial_link.connected and not self.emergency_latched:
+                try:
+                    self.serial_link.send("STOP")
+                except Exception as stop_error:
+                    self.events.put(("log", f"Could not stop calibration motion: {stop_error}"))
+            self.events.put(("camera_calibration_error", str(exc)))
+        except Exception as exc:
+            if self.serial_link.connected:
+                try:
+                    self.serial_link.send("STOP")
+                except Exception as stop_error:
+                    self.events.put(("log", f"Could not stop calibration motion: {stop_error}"))
+            self.events.put(("camera_calibration_error", str(exc)))
+
+    def _camera_j1_calibration_finished(self, status: str) -> None:
+        self._camera_j1_calibration_active = False
+        self._camera_j1_cancel_event = None
+        self._camera_j1_original_calibration = None
+        self.camera_calibrate_btn.configure(
+            text="Calibrate J1 origin",
+            state="normal" if self.camera_feed.connected else "disabled",
+        )
+        self.camera_calibrate_j1_btn.configure(
+            text="Auto-calibrate J1",
+            state="normal" if self.camera_feed.connected else "disabled",
+        )
+        self.camera_action_status_var.set(status)
+        self._render_camera_frame()
+
+    def _camera_j1_calibration_succeeded(self, payload: str) -> None:
+        try:
+            result = json.loads(payload)
+            calibration = validate_j1_calibration(result["calibration"])
+            zero_heading = float(result["zero_heading"])
+            if not math.isfinite(zero_heading):
+                raise ValueError("Detected camera frame angle is not finite.")
+        except (KeyError, TypeError, ValueError) as exc:
+            self._camera_j1_calibration_finished(f"J1 calibration rejected: {exc}")
+            return
+
+        previous_calibration = self._camera_j1_original_calibration
+        previous_frame_angle = self._camera_j1_original_frame_angle
+        self.j1_calibration = calibration
+        self.camera_picker.calibrate_frame_heading(zero_heading)
+        if not self._ik_apply_settings(save=False, quiet=True):
+            self.j1_calibration = previous_calibration
+            self.camera_picker.frame_angle_rad = previous_frame_angle
+            self._ik_apply_settings(save=False, quiet=True)
+            self._camera_j1_calibration_finished("Could not apply the J1 calibration.")
+            return
+        try:
+            self._save_config()
+        except OSError as exc:
+            self.j1_calibration = previous_calibration
+            self.camera_picker.frame_angle_rad = previous_frame_angle
+            self._ik_apply_settings(save=False, quiet=True)
+            self._camera_j1_calibration_finished(f"Could not save J1 calibration: {exc}")
+            return
+        self._camera_j1_calibration_finished(
+            "Automatic J1 calibration complete and saved. IK now uses the measured seam mapping."
+        )
+
+    def _camera_clear_j1_calibration(self) -> None:
+        if self._camera_j1_calibration_active:
+            self.camera_action_status_var.set(
+                "Wait for automatic J1 calibration to finish or abort it before clearing."
+            )
+            return
+        previous_calibration = self.j1_calibration
+        self.j1_calibration = None
+        if not self._ik_apply_settings(save=False, quiet=True):
+            self.j1_calibration = previous_calibration
+            self._ik_update_limits()
+            self.camera_action_status_var.set("Could not clear J1 calibration.")
+            return
+        try:
+            self._save_config()
+        except OSError as exc:
+            self.j1_calibration = previous_calibration
+            self._ik_apply_settings(save=False, quiet=True)
+            self.camera_action_status_var.set(f"Could not clear J1 calibration: {exc}")
+            return
+        self.camera_action_status_var.set(
+            "J1 calibration cleared; using the configured sign and offset."
+        )
 
     def _camera_canvas_pick(self, event) -> None:
         region = self._camera_image_region
@@ -801,20 +1439,30 @@ class RobotDashboard:
             and image_y <= event.y < image_y + image_height
         ):
             return
-        x = round((event.x - image_x) * source_width / image_width)
-        y = round((event.y - image_y) * source_height / image_height)
+        x = min(source_width - 1, round((event.x - image_x) * source_width / image_width))
+        y = min(source_height - 1, round((event.y - image_y) * source_height / image_height))
 
-        if self._camera_calibrating_frame:
-            self._camera_calibrating_frame = False
-            self.camera_calibrate_frame_btn.configure(text="Calibrate J1 frame")
-            self._camera_apply_frame_calibration(x, y)
+        if self._camera_calibrating_tcp:
+            if event.num == 3:
+                self.camera_action_status_var.set(
+                    "Left-click the physical TCP/tool point to apply calibration."
+                )
+            else:
+                self._camera_capture_tcp_point(x, y)
         elif event.num == 3 or self._camera_calibrating:
             self.camera_picker.on_mouse(cv.EVENT_RBUTTONDOWN, x, y, 0, None)
             self._camera_calibrating = False
             self.camera_calibrate_btn.configure(text="Calibrate J1 origin")
-            self.camera_action_status_var.set(
-                "J1 origin calibrated. Click a target, then press Enter or Move to target."
-            )
+            try:
+                self._save_config()
+            except OSError as exc:
+                self.camera_action_status_var.set(
+                    f"J1 origin calibrated for this session, but could not save it: {exc}"
+                )
+            else:
+                self.camera_action_status_var.set(
+                    "J1 origin calibrated and saved. Click a target, then press Enter or Move to target."
+                )
         elif self.camera_picker.origin is None:
             self.camera_action_status_var.set("Calibrate the J1 origin before selecting a target.")
         else:
@@ -832,6 +1480,8 @@ class RobotDashboard:
                 self.camera_action_status_var.set(
                     f"Selected X={target_x:.1f}, Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
                 )
+                if self.camera_grip_mode_var.get():
+                    self._camera_grip_pick((target_x, target_y, plane_z_mm))
         self.camera_canvas.focus_set()
         self._render_camera_frame()
 
@@ -851,6 +1501,9 @@ class RobotDashboard:
             self.camera_action_status_var.set("Z plane must be a finite value in millimetres.")
             return
         target_x, target_y = selected[2], selected[3]
+        if self.camera_grip_mode_var.get():
+            self._camera_grip_pick((target_x, target_y, plane_z_mm))
+            return
         self.camera_action_status_var.set(
             f"Checking camera target X={target_x:.1f}, Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
         )
@@ -859,6 +1512,110 @@ class RobotDashboard:
             confirmation_parent=self.camera_tab,
         )
         self.camera_action_status_var.set(self.ik_status_var.get())
+
+    def _camera_grip_instructions(
+        self, target_mm: tuple[float, float, float], speed_percent: int
+    ) -> tuple[list[Instruction], float]:
+        current_servo = self._ik_current_servo()
+        current_q = self._ik_servo_to_q(current_servo)
+        current_tcp = self.ik.tool_point(current_q)
+        target = tuple(value / 1000 for value in target_mm)
+        clearance_m = self.grip_clearance_mm / 1000
+        route_z = max(current_tcp[2], target[2]) + clearance_m
+        phases = (
+            ("lift", (current_tcp[0], current_tcp[1], route_z)),
+            ("travel", (target[0], target[1], route_z)),
+            ("lower", target),
+        )
+        expected_pitch = self.ik.level + self.ik.trim
+        instructions = []
+        previous_servo = current_servo
+        previous_q = current_q
+        final_q = None
+        max_jump = 0.0
+        for phase, point in phases:
+            q, message = self.ik.solve(point, previous_q)
+            if q is None:
+                raise ValueError(
+                    f"{phase.capitalize()} point is not IK-reachable "
+                    f"({point[0] * 1000:.1f}, {point[1] * 1000:.1f}, "
+                    f"{point[2] * 1000:.1f}) mm: {message}."
+                )
+            servo = [round(value, 1) + 0.0 for value in self._ik_q_to_servo(q)]
+            max_jump = max(
+                max_jump,
+                max(abs(value - previous) for value, previous in zip(servo, previous_servo)),
+            )
+            if servo != previous_servo:
+                instructions.append(Instruction(
+                    "move",
+                    self._ik_move_command(servo, speed_percent),
+                    {index + 1: value for index, value in enumerate(servo)},
+                    speed_percent=speed_percent,
+                ))
+                previous_servo = servo
+            previous_q = q
+            final_q = q
+
+        if final_q is None:
+            raise ValueError("Could not solve the grip route.")
+        if abs(self.ik.hand_pitch(final_q) - expected_pitch) > 1e-6:
+            raise ValueError("IK did not preserve the configured tool pitch at the picked point.")
+        return instructions, max_jump
+
+    def _camera_grip_pick(self, target_mm: tuple[float, float, float]) -> None:
+        if not self.camera_feed.connected:
+            self.camera_action_status_var.set("Start the camera before using grip mode.")
+            return
+        if self._camera_calibrating_tcp or self._camera_j1_calibration_active:
+            self.camera_action_status_var.set("Finish camera calibration before using grip mode.")
+            return
+        if self.emergency_latched:
+            self.camera_action_status_var.set("Grip mode is blocked by the active E-stop.")
+            return
+        if self.cycle_thread is not None and self.cycle_thread.is_alive():
+            self.camera_action_status_var.set("Wait for the current robot sequence to finish.")
+            return
+        if not self.dry_run_var.get() and (
+            not self.serial_link.connected or not self.hardware_armed
+        ):
+            self.camera_action_status_var.set(
+                "Connect the ESP32 and ARM the servos, or enable dry-run to test the grip route."
+            )
+            return
+        speed_percent = self._ik_speed_percent()
+        if speed_percent is None:
+            self.camera_action_status_var.set(
+                "IK speed must be a valid integer before using grip mode."
+            )
+            return
+        if not self._camera_commit_grip_clearance():
+            return
+        try:
+            instructions, max_jump = self._camera_grip_instructions(
+                target_mm, speed_percent
+            )
+        except ValueError as exc:
+            self.camera_action_status_var.set(f"Grip route rejected: {exc}")
+            return
+        if not instructions:
+            self.camera_action_status_var.set("Grip route contains no movement.")
+            return
+
+        if max_jump > IK_PATH_JUMP_WARN_DEG and not messagebox.askokcancel(
+            "Grip mode",
+            f"A grip move changes a joint by up to {max_jump:.0f}°. Continue?",
+            parent=self.camera_tab,
+        ):
+            self.camera_action_status_var.set("Grip route cancelled.")
+            return
+
+        self.camera_action_status_var.set(
+            f"Grip mode: three direct IK moves at {speed_percent}% speed "
+            f"(lift, travel, lower to Z={target_mm[2]:.1f} mm)."
+        )
+        self._camera_grip_sequence_active = True
+        self.start_cycle(instructions)
 
     def _camera_tab_enter(self) -> None:
         plane_z_mm = self._ik_2d_height_mm()
@@ -1267,6 +2024,12 @@ class RobotDashboard:
         style.configure("TFrame", background=colors["bg"])
         style.configure("TLabel", background=colors["bg"], foreground=colors["fg"])
         style.configure("TButton", background=colors["panel"], foreground=colors["fg"])
+        style.configure("GripActive.TButton", background="#039855", foreground="white")
+        style.map(
+            "GripActive.TButton",
+            background=[("active", "#027a48"), ("!disabled", "#039855")],
+            foreground=[("!disabled", "white")],
+        )
         style.configure("TCheckbutton", background=colors["bg"], foreground=colors["fg"])
         style.configure("TRadiobutton", background=colors["bg"], foreground=colors["fg"])
         style.configure("TNotebook", background=colors["bg"])
@@ -1422,12 +2185,56 @@ class RobotDashboard:
         self.gripper_angle_var.set(f"{angle:.1f}°")
         if hasattr(self, "gripper_level_label"):
             self.gripper_level_label.configure(text=f"{level:.0f}%  ({angle:.1f}°)")
+        self._camera_update_gripper_buttons()
         self.gripper_toggle_open = level <= 0.5
         if hasattr(self, "gripper_toggle_btn"):
             self.gripper_toggle_btn.configure(text="GRIPPER: OPEN" if self.gripper_toggle_open else
                                               ("GRIPPER: CLOSED" if level >= 99.5 else "GRIPPER: PARTIAL"))
         if send:
             self._send_axis_jog(5)
+
+    def _camera_update_gripper_buttons(self) -> None:
+        if not hasattr(self, "camera_grip_open_btn"):
+            return
+        level = float(self.gripper_level_var.get())
+        self.camera_grip_open_btn.configure(
+            style="GripActive.TButton" if level <= 0.5 else "TButton"
+        )
+        self.camera_grip_close_btn.configure(
+            style="GripActive.TButton" if level >= 99.5 else "TButton"
+        )
+
+    def _camera_commit_grip_clearance(self, _event=None) -> bool:
+        try:
+            clearance = float(self.grip_clearance_var.get())
+        except (ValueError, tk.TclError):
+            clearance = math.nan
+        if not math.isfinite(clearance) or not 1.0 <= clearance <= 100.0:
+            self.grip_clearance_var.set(f"{self.grip_clearance_mm:g}")
+            self.camera_action_status_var.set(
+                "Safe-height clearance must be between 1 and 100 mm; previous value kept."
+            )
+            return False
+
+        changed = clearance != self.grip_clearance_mm
+        self.grip_clearance_mm = clearance
+        self.grip_clearance_var.set(f"{clearance:g}")
+        if changed:
+            try:
+                self._save_config()
+            except OSError as exc:
+                self.camera_action_status_var.set(
+                    f"Safe-height clearance updated for this session, but could not save it: {exc}"
+                )
+            else:
+                self.camera_action_status_var.set(
+                    f"Grip-mode safe-height clearance set to +{clearance:g} mm and saved."
+                )
+        return True
+
+    def _camera_commit_grip_clearance_enter(self, event=None) -> str:
+        self._camera_commit_grip_clearance(event)
+        return "break"
 
     def _gripper_preview(self, value: str) -> None:
         try:
@@ -1462,6 +2269,9 @@ class RobotDashboard:
 
     def _send_axis_jog(self, idx: int) -> None:
         if idx not in (1, 2, 3, 4, 5):
+            return
+        if self._camera_j1_calibration_active:
+            self._log("Manual jog is disabled during automatic J1 calibration.")
             return
         if self.emergency_latched:
             self._log("Không thể jog: đang khóa E-stop. Hãy kiểm tra an toàn trước khi reset.")
@@ -1505,6 +2315,8 @@ class RobotDashboard:
         self._log("Checkpoint đã ghi J1 (BASE), J2, J3, J4 và J5 vào chương trình.")
 
     def _slider_preview(self, idx: int, value: float) -> None:
+        if self._camera_j1_calibration_active:
+            return
         self.joint_values[idx] = value
         # URDF revolute order: J1 base, then J2/J3/J4 arm, optional J5 gripper.
         self.viewer.set_angles({idx: value})
@@ -1533,6 +2345,11 @@ class RobotDashboard:
             self.port_var.set("")
 
     def toggle_connection(self) -> None:
+        if self._camera_j1_calibration_active or self._camera_calibrating_tcp:
+            self.camera_action_status_var.set(
+                "Finish camera calibration before changing the UART connection."
+            )
+            return
         if self.serial_link.connected:
             if self.cycle_thread and self.cycle_thread.is_alive():
                 messagebox.showwarning("UART", "Hãy nhấn STOP và chờ chu trình dừng trước khi ngắt UART.")
@@ -1590,6 +2407,12 @@ class RobotDashboard:
 
     def start_cycle(self, instructions: Optional[list[Instruction]] = None,
                     initial_instructions: Optional[list[Instruction]] = None) -> None:
+        if self._camera_calibrating_tcp:
+            self._log("Complete or cancel TCP calibration before starting a program cycle.")
+            return
+        if self._camera_j1_calibration_active:
+            self._log("Stop or finish automatic J1 calibration before starting a program cycle.")
+            return
         if self.emergency_latched:
             messagebox.showwarning("E-stop đang khóa", "Hãy kiểm tra robot và nhấn Reset E-stop trước khi chạy.")
             return
@@ -1682,6 +2505,12 @@ class RobotDashboard:
     def emergency_stop(self) -> None:
         self.emergency_latched = True
         self.hardware_armed = False
+        if self._camera_calibrating_tcp:
+            self._camera_cancel_tcp_calibration(
+                "TCP calibration cancelled by emergency stop; previous calibration kept."
+            )
+        if self._camera_j1_cancel_event is not None:
+            self._camera_j1_cancel_event.set()
         self.stop_event.set()
         if self.serial_link.connected:
             try:
@@ -1695,6 +2524,9 @@ class RobotDashboard:
                                "Nếu có nguy hiểm, dùng nút E-stop phần cứng để ngắt nguồn servo.")
 
     def arm_servos(self) -> None:
+        if self._camera_j1_calibration_active:
+            self._log("Cannot change servo arming state during automatic J1 calibration.")
+            return
         if self.dry_run_var.get():
             self._log("Đang ở chế độ mô phỏng; ARM phần cứng không được gửi.")
             return
@@ -1714,6 +2546,9 @@ class RobotDashboard:
             self.events.put(("arm_error", str(exc)))
 
     def reset_emergency(self) -> None:
+        if self._camera_j1_calibration_active:
+            self._log("Abort automatic J1 calibration before resetting E-stop.")
+            return
         if not self.emergency_latched:
             self._log("Khóa E-stop trên dashboard hiện không được kích hoạt.")
             return
@@ -1795,6 +2630,8 @@ class RobotDashboard:
         self.ik_geom = default_geometry()
         self.ik = ArmIK(self.ik_geom)
         self.ik_urdf_path = ""
+        self.j1_calibration: list[tuple[float, float]] | None = None
+        self.tcp_calibration_samples: list[TcpCalibrationSample] = []
         # servo_deg = sign * (q_urdf_deg - offset)   (defaults: servo 0 = middle of each URDF joint range)
         self.ik_signs = [1.0, 1.0, 1.0, 1.0]
         self.ik_offs = [0.0, 0.0, 0.0, 0.0]
@@ -1851,6 +2688,26 @@ class RobotDashboard:
             if len(cfg.get("offset_deg", [])) == 4:
                 for var, v in zip(self.ik_off_vars, cfg["offset_deg"]):
                     var.set(f"{float(v):g}")
+            if "j1_calibration" in cfg:
+                try:
+                    self.j1_calibration = validate_j1_calibration(
+                        cfg["j1_calibration"]
+                    )
+                except (TypeError, ValueError) as exc:
+                    self.j1_calibration = None
+                    self.camera_action_status_var.set(
+                        f"Saved J1 calibration is invalid; please recalibrate it: {exc}"
+                    )
+            if "tcp_calibration_samples" in cfg:
+                try:
+                    self.tcp_calibration_samples = validate_tcp_calibration_samples(
+                        cfg["tcp_calibration_samples"]
+                    )
+                except ValueError as exc:
+                    self.tcp_calibration_samples = []
+                    self.camera_action_status_var.set(
+                        f"Saved TCP calibration samples are invalid: {exc}"
+                    )
             if len(cfg.get("tool_mm", [])) == 3:
                 for var, v in zip(self.ik_tool_vars, cfg["tool_mm"]):
                     var.set(f"{float(v):g}")
@@ -1867,11 +2724,29 @@ class RobotDashboard:
         except Exception:
             pass
         self.ik_urdf_var.set(self.ik_urdf_path)
+        loaded_calibration = []
+        if self.camera_picker.origin is not None:
+            loaded_calibration.append("saved J1 camera origin")
+        if self.tcp_calibration_samples:
+            loaded_calibration.append(
+                f"{len(self.tcp_calibration_samples)} TCP calibration samples"
+            )
+        status_parts = []
+        if loaded_calibration:
+            status_parts.append(f"Loaded {' and '.join(loaded_calibration)} from config.")
+        if self._camera_origin_load_error:
+            status_parts.append(self._camera_origin_load_error)
+        if self._camera_grip_clearance_load_error:
+            status_parts.append(self._camera_grip_clearance_load_error)
+        if status_parts:
+            self.camera_action_status_var.set(" ".join(status_parts))
         self._ik_apply_settings(save=False, quiet=True)
 
     def _ik_config_dict(self) -> dict:
         return {
             "sign": self.ik_signs, "offset_deg": self.ik_offs,
+            "j1_calibration": self.j1_calibration,
+            "tcp_calibration_samples": self.tcp_calibration_samples,
             "tool_mm": [float(v.get() or 0) if self._is_num(v.get()) else 0.0 for v in self.ik_tool_vars],
             "level_deg": float(self.ik_level_var.get()) if self._is_num(self.ik_level_var.get()) else 0.0,
             "jog_step_mm": float(self.ik_step_var.get()) if self._is_num(self.ik_step_var.get()) else 5.0,
@@ -2117,6 +2992,16 @@ class RobotDashboard:
             self._draw_ik_2d_view()
 
     def _ik_apply_settings(self, save: bool = True, quiet: bool = False) -> bool:
+        if self._camera_calibrating_tcp and not quiet:
+            self.ik_status_var.set(
+                "Complete or cancel TCP calibration before changing IK settings."
+            )
+            return False
+        if self._camera_j1_calibration_active and not quiet:
+            self.ik_status_var.set(
+                "IK settings cannot be changed during automatic J1 calibration."
+            )
+            return False
         try:
             signs = [-1.0 if v.get().strip().startswith("-") else 1.0 for v in self.ik_sign_vars]
             offs = [float(v.get()) for v in self.ik_off_vars]
@@ -2149,18 +3034,35 @@ class RobotDashboard:
     def _ik_update_limits(self) -> None:
         """IK joint limits = URDF limits intersected with the servo range mapped into URDF angles."""
         for i in range(4):
-            a = math.radians(self.ik_signs[i] * self.min_deg + self.ik_offs[i])
-            b = math.radians(self.ik_signs[i] * self.max_deg + self.ik_offs[i])
+            if i == 0 and self.j1_calibration is not None:
+                a = math.radians(self.j1_calibration[0][1])
+                b = math.radians(self.j1_calibration[-1][1])
+            else:
+                a = math.radians(self.ik_signs[i] * self.min_deg + self.ik_offs[i])
+                b = math.radians(self.ik_signs[i] * self.max_deg + self.ik_offs[i])
             lo, hi = self.ik_geom.limits[i]
             self.ik.limits[i] = (max(lo, min(a, b)), min(hi, max(a, b)))
 
     def _ik_servo_to_q(self, servo) -> list:
-        return [math.radians(self.ik_signs[i] * servo[i] + self.ik_offs[i]) for i in range(4)]
+        q = [
+            math.radians(self.ik_signs[i] * servo[i] + self.ik_offs[i])
+            for i in range(4)
+        ]
+        if self.j1_calibration is not None:
+            q[0] = math.radians(
+                j1_servo_to_ik_degrees(servo[0], self.j1_calibration)
+            )
+        return q
 
     def _ik_q_to_servo(self, q) -> list:
         out = []
         for i in range(4):
-            v = self.ik_signs[i] * (math.degrees(q[i]) - self.ik_offs[i])
+            if i == 0 and self.j1_calibration is not None:
+                v = j1_ik_to_servo_degrees(
+                    math.degrees(q[i]), self.j1_calibration
+                )
+            else:
+                v = self.ik_signs[i] * (math.degrees(q[i]) - self.ik_offs[i])
             out.append(max(self.min_deg, min(self.max_deg, v)))
         return out
 
@@ -2174,6 +3076,11 @@ class RobotDashboard:
         return self.ik.tool_point(self._ik_current_q())
 
     def _activate_urdf(self, path: str, save: bool = True) -> bool:
+        if self._camera_j1_calibration_active or self._camera_calibrating_tcp:
+            self.ik_status_var.set(
+                "URDF changes are disabled during camera calibration."
+            )
+            return False
         resolved_path = str(Path(path).resolve())
         geom = parse_urdf_geometry(resolved_path)
         previous = (self.ik_geom, self.ik, self.ik_urdf_path)
@@ -2223,6 +3130,14 @@ class RobotDashboard:
         self.ik_status_var.set(f"Đã thêm điểm 3D: {point[0] * 1000:.1f}, {point[1] * 1000:.1f}, {point[2] * 1000:.1f} mm")
 
     def ik_apply_j4_trim(self) -> None:
+        if self._camera_calibrating_tcp:
+            self.ik_status_var.set("Keep the robot stationary until TCP calibration is complete.")
+            return
+        if self._camera_j1_calibration_active:
+            self.ik_status_var.set(
+                "IK settings cannot be changed during automatic J1 calibration."
+            )
+            return
         new_trim = float(self.ik_j4_trim_var.get())
         tcp = self._ik_tcp()                      # TCP before the change: it must stay where it is
         old_trim = self.ik_trim_deg
@@ -2312,6 +3227,9 @@ class RobotDashboard:
         return instructions
 
     def _ik_send(self, servo) -> bool:
+        if self._camera_j1_calibration_active:
+            self.ik_status_var.set("IK moves are disabled during automatic J1 calibration.")
+            return False
         if self.emergency_latched:
             self._log("Không thể jog IK: đang khóa E-stop.")
             return False
@@ -2625,14 +3543,36 @@ class RobotDashboard:
                     if upper_payload.startswith("READY"):
                         self.status_var.set("ESP32 sẵn sàng – DISARMED")
                         self.hardware_armed = False
+                        if self._camera_calibrating_tcp:
+                            self._camera_cancel_tcp_calibration(
+                                "TCP calibration cancelled because the servos were disarmed."
+                            )
                     elif upper_payload.startswith("EVENT ESTOP"):
                         self.emergency_latched = True
                         self.hardware_armed = False
+                        if self._camera_j1_cancel_event is not None:
+                            self._camera_j1_cancel_event.set()
+                        if self._camera_calibrating_tcp:
+                            self._camera_cancel_tcp_calibration(
+                                "TCP calibration cancelled by E-stop; previous calibration kept."
+                            )
                         self.status_var.set("ESP32 E-STOP LATCHED")
                     elif upper_payload.startswith("STATUS "):
                         self.hardware_armed = "ARMED=1" in upper_payload
+                        if not self.hardware_armed and self._camera_j1_cancel_event is not None:
+                            self._camera_j1_cancel_event.set()
+                        if not self.hardware_armed and self._camera_calibrating_tcp:
+                            self._camera_cancel_tcp_calibration(
+                                "TCP calibration cancelled because the servos were disarmed."
+                            )
                         if "ESTOP=1" in upper_payload:
                             self.emergency_latched = True
+                            if self._camera_j1_cancel_event is not None:
+                                self._camera_j1_cancel_event.set()
+                            if self._camera_calibrating_tcp:
+                                self._camera_cancel_tcp_calibration(
+                                    "TCP calibration cancelled by E-stop; previous calibration kept."
+                                )
                         status_angles = parse_status_angles(payload)
                         if status_angles:
                             self._apply_angle_update(status_angles)
@@ -2649,12 +3589,26 @@ class RobotDashboard:
                     angles = {int(k): float(v) for k, v in json.loads(payload).items()}
                     self._apply_angle_update(angles)
                     self.viewer.set_angles(angles)
+                elif kind == "camera_calibration_done":
+                    self._camera_j1_calibration_succeeded(payload)
+                elif kind == "camera_calibration_error":
+                    self._camera_j1_calibration_finished(
+                        f"Automatic J1 calibration failed: {payload}"
+                    )
                 elif kind == "cycle_done":
                     self._log(payload)
                     self.start_btn.configure(state="normal")
+                    if self._camera_grip_sequence_active:
+                        self._camera_grip_sequence_active = False
+                        self.camera_action_status_var.set("Grip mode sequence finished.")
                 elif kind == "cycle_error":
                     self._log(f"LỖI CHU TRÌNH: {payload}")
                     self.start_btn.configure(state="normal")
+                    if self._camera_grip_sequence_active:
+                        self._camera_grip_sequence_active = False
+                        self.camera_action_status_var.set(
+                            f"Grip mode sequence failed: {payload}"
+                        )
                     if self.serial_link.connected:
                         try:
                             self.serial_link.send("STOP")
@@ -2686,6 +3640,8 @@ class RobotDashboard:
 
     def on_close(self) -> None:
         self.stop_event.set()
+        if self._camera_j1_cancel_event is not None:
+            self._camera_j1_cancel_event.set()
         self.camera_feed.stop()
         if self.serial_link.connected:
             try:

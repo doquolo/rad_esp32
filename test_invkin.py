@@ -1,3 +1,4 @@
+import json
 import math
 import threading
 import time
@@ -6,19 +7,34 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import cv2 as cv
 import numpy as np
 
 from camera import (
     RECTIFIED_HEIGHT,
+    RECTIFIED_WIDTH,
     ROBOT_VIEWPORT_HEIGHT_MM,
     RectifiedCameraFeed,
     RobotCameraPicker,
+    detect_robot_body_seam_angle,
     encode_rgb_ppm,
     rectified_pixel_to_robot_mm,
     robot_mm_to_rectified_pixel,
+    validate_camera_origin_px,
 )
 from dashboard import IK_2D_BOUNDARY_REFINE_M, RobotDashboard
-from invkin import ArmIK, default_geometry, parse_urdf_geometry, solve_adaptive_path
+from invkin import (
+    ArmIK,
+    average_tcp_calibration_corrections,
+    default_geometry,
+    j1_ik_to_servo_degrees,
+    j1_servo_to_ik_degrees,
+    parse_urdf_geometry,
+    solve_adaptive_path,
+    tool_xy_offset_correction,
+    validate_tcp_calibration_samples,
+    validate_j1_calibration,
+)
 
 
 class AdaptivePathTests(unittest.TestCase):
@@ -68,15 +84,259 @@ class IKTopDownProjectionTests(unittest.TestCase):
         self.assertLess(px, cx)
 
 
+class CameraTcpCalibrationInteractionTests(unittest.TestCase):
+    def test_clicking_a_sample_keeps_multi_point_calibration_active(self):
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard._camera_image_region = (10, 20, 100, 50, 200, 100)
+        dashboard.camera_picker = SimpleNamespace(active=True)
+        dashboard._camera_calibrating_tcp = True
+        dashboard.camera_action_status_var = SimpleNamespace(set=mock.Mock())
+        dashboard._camera_capture_tcp_point = mock.Mock()
+        dashboard.camera_canvas = SimpleNamespace(focus_set=mock.Mock())
+        dashboard._render_camera_frame = mock.Mock()
+
+        dashboard._camera_canvas_pick(SimpleNamespace(x=20, y=30, num=1))
+
+        self.assertTrue(dashboard._camera_calibrating_tcp)
+        dashboard._camera_capture_tcp_point.assert_called_once_with(20, 20)
+
+
+class CameraGripperControlTests(unittest.TestCase):
+    def test_camera_buttons_highlight_only_the_selected_endpoint(self):
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard.camera_grip_open_btn = mock.Mock()
+        dashboard.camera_grip_close_btn = mock.Mock()
+
+        for level, expected_open, expected_close in (
+            (0, "GripActive.TButton", "TButton"),
+            (100, "TButton", "GripActive.TButton"),
+            (50, "TButton", "TButton"),
+        ):
+            dashboard.gripper_level_var = SimpleNamespace(get=lambda level=level: level)
+            dashboard._camera_update_gripper_buttons()
+            self.assertEqual(
+                dashboard.camera_grip_open_btn.configure.call_args.kwargs["style"],
+                expected_open,
+            )
+            self.assertEqual(
+                dashboard.camera_grip_close_btn.configure.call_args.kwargs["style"],
+                expected_close,
+            )
+
+    def test_safe_height_input_saves_valid_values_and_rejects_invalid_values(self):
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard.grip_clearance_mm = 10.0
+        dashboard.grip_clearance_var = mock.Mock()
+        dashboard.grip_clearance_var.get.side_effect = ["25", "0"]
+        dashboard.camera_action_status_var = mock.Mock()
+        dashboard._save_config = mock.Mock()
+
+        self.assertTrue(dashboard._camera_commit_grip_clearance())
+        self.assertEqual(dashboard.grip_clearance_mm, 25.0)
+        dashboard._save_config.assert_called_once_with()
+
+        self.assertFalse(dashboard._camera_commit_grip_clearance())
+        self.assertEqual(dashboard.grip_clearance_mm, 25.0)
+        dashboard.grip_clearance_var.set.assert_called_with("25")
+        dashboard._save_config.assert_called_once_with()
+
+
+class CameraOriginPersistenceTests(unittest.TestCase):
+    def test_saved_origin_is_validated_in_rectified_frame_coordinates(self):
+        self.assertEqual(
+            validate_camera_origin_px([RECTIFIED_WIDTH - 1, 0]),
+            (float(RECTIFIED_WIDTH - 1), 0.0),
+        )
+
+        with self.assertRaisesRegex(ValueError, "outside"):
+            validate_camera_origin_px([RECTIFIED_WIDTH, 0])
+        with self.assertRaisesRegex(ValueError, "numeric"):
+            validate_camera_origin_px([None, 20])
+
+
 class IKReachabilityBoundaryTests(unittest.TestCase):
     @staticmethod
     def make_dashboard():
         dashboard = RobotDashboard.__new__(RobotDashboard)
-        dashboard.ik = ArmIK(default_geometry())
+        dashboard.ik_geom = default_geometry()
+        dashboard.ik = ArmIK(dashboard.ik_geom)
         dashboard.ik_signs = [1.0] * 4
         dashboard.ik_offs = [0.0] * 4
+        dashboard.min_deg = -90.0
+        dashboard.max_deg = 90.0
+        dashboard.j1_calibration = None
         dashboard.joint_values = {}
         return dashboard
+
+    def test_j1_five_point_calibration_maps_both_directions(self):
+        calibration = validate_j1_calibration(
+            [(-90, -82), (-45, -40), (0, 0), (45, 39), (90, 76)]
+        )
+
+        self.assertAlmostEqual(j1_servo_to_ik_degrees(22.5, calibration), 19.5)
+        self.assertAlmostEqual(j1_ik_to_servo_degrees(19.5, calibration), 22.5)
+        self.assertAlmostEqual(j1_servo_to_ik_degrees(100, calibration), 76)
+        self.assertAlmostEqual(j1_ik_to_servo_degrees(90, calibration), 90)
+
+    def test_j1_calibration_rejects_non_monotonic_measurements(self):
+        with self.assertRaisesRegex(ValueError, "monotonically"):
+            validate_j1_calibration(
+                [(-90, -80), (-45, -30), (0, 0), (45, -5), (90, 80)]
+            )
+
+    def test_j1_calibration_supports_reversed_servo_direction(self):
+        calibration = validate_j1_calibration(
+            [(-90, 82), (-45, 40), (0, 0), (45, -39), (90, -76)]
+        )
+
+        self.assertAlmostEqual(j1_servo_to_ik_degrees(45, calibration), -39)
+        self.assertAlmostEqual(j1_ik_to_servo_degrees(-39, calibration), 45)
+
+    def test_camera_tcp_calibration_recovers_forward_and_left_tool_offsets(self):
+        ik = ArmIK(default_geometry())
+        q = [0.6, 0.2, -0.1, 0.3]
+        ik.set_tool(0.0, 0.0, 0.0)
+        predicted = ik.tool_point(q)
+        ik.set_tool(0.028, 0.0, -0.006)
+        measured = ik.tool_point(q)
+
+        forward, left = tool_xy_offset_correction(
+            q[0],
+            ik.hand_pitch(q),
+            ik.geom.s1,
+            (predicted[0], predicted[1]),
+            (measured[0], measured[1]),
+        )
+
+        self.assertAlmostEqual(forward, 0.028)
+        self.assertAlmostEqual(left, -0.006)
+
+    def test_camera_tcp_calibration_rejects_nearly_vertical_tool_orientation(self):
+        with self.assertRaisesRegex(ValueError, "roughly horizontal"):
+            tool_xy_offset_correction(
+                0.0, math.pi / 2, 1.0, (0.0, 0.0), (0.01, 0.0)
+            )
+
+    def test_camera_grip_route_lifts_travels_and_finishes_at_target_pitch(self):
+        dashboard = self.make_dashboard()
+        current_q, message = dashboard.ik.solve((0.15, 0.0, 0.09), [0.0] * 4)
+        self.assertEqual(message, "ok")
+        current_servo = dashboard._ik_q_to_servo(current_q)
+        dashboard.joint_values = {
+            index + 1: angle for index, angle in enumerate(current_servo)
+        }
+        dashboard.ik_path_step_var = SimpleNamespace(get=lambda: "10")
+        dashboard.grip_clearance_mm = 10.0
+
+        instructions, _max_jump = dashboard._camera_grip_instructions(
+            (140.0, 0.0, 90.0), 100
+        )
+
+        self.assertEqual(len(instructions), 3)
+        self.assertTrue(all(instruction.speed_percent == 100 for instruction in instructions))
+        expected_poses = (
+            (0.15, 0.0, 0.10),
+            (0.14, 0.0, 0.10),
+            (0.14, 0.0, 0.09),
+        )
+        final_q = None
+        for instruction, expected_pose in zip(instructions, expected_poses):
+            servo = [instruction.joints[index + 1] for index in range(4)]
+            q = dashboard._ik_servo_to_q(servo)
+            actual_pose = dashboard.ik.tool_point(q)
+            for actual, expected in zip(actual_pose, expected_pose):
+                self.assertAlmostEqual(actual, expected, places=3)
+            final_q = q
+
+        self.assertLessEqual(
+            abs(
+                dashboard.ik.hand_pitch(final_q)
+                - (dashboard.ik.level + dashboard.ik.trim)
+            ),
+            math.radians(0.15),
+        )
+
+    def test_tcp_samples_round_trip_through_json_and_average_offsets(self):
+        sample_template = {
+            "servo_angles_deg": [0, 10, 20, 30],
+            "q1_deg": 0,
+            "hand_pitch_deg": 0,
+            "predicted_x_mm": 100,
+            "predicted_y_mm": 50,
+            "measured_x_mm": 110,
+            "measured_y_mm": 46,
+            "correction_forward_mm": 10,
+            "correction_left_mm": -4,
+        }
+        raw_samples = []
+        for index, (forward, left) in enumerate(((10, -4), (20, -2), (30, 0))):
+            sample = dict(sample_template)
+            sample["servo_angles_deg"] = [0, 10 + index * 10, 20, 30]
+            sample["correction_forward_mm"] = forward
+            sample["correction_left_mm"] = left
+            raw_samples.append(sample)
+
+        restored = validate_tcp_calibration_samples(
+            json.loads(json.dumps(raw_samples))
+        )
+        forward, left, rms_spread = average_tcp_calibration_corrections(restored)
+
+        self.assertEqual(len(restored), 3)
+        self.assertAlmostEqual(forward, 20)
+        self.assertAlmostEqual(left, -2)
+        self.assertAlmostEqual(rms_spread, math.sqrt(208 / 3))
+
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard.ik_signs = [1.0] * 4
+        dashboard.ik_offs = [0.0] * 4
+        dashboard.j1_calibration = None
+        dashboard.tcp_calibration_samples = restored
+        dashboard.ik_tool_vars = [
+            SimpleNamespace(get=lambda value=value: str(value))
+            for value in (20, 0, -2)
+        ]
+        dashboard.ik_level_var = SimpleNamespace(get=lambda: "0")
+        dashboard.ik_step_var = SimpleNamespace(get=lambda: "5")
+        dashboard.ik_path_step_var = SimpleNamespace(get=lambda: "20")
+        dashboard._ik_speed_percent = lambda: 100
+        dashboard.ik_method_var = SimpleNamespace(get=lambda: "Thẳng (Linear)")
+        dashboard.ik_closed_var = SimpleNamespace(get=lambda: False)
+        dashboard.ik_urdf_path = ""
+        dashboard.ik_pick_z_var = SimpleNamespace(get=lambda: "100")
+        dashboard.ik_trim_deg = 0.0
+        saved_config = json.loads(json.dumps(dashboard._ik_config_dict()))
+        self.assertEqual(
+            validate_tcp_calibration_samples(saved_config["tcp_calibration_samples"]),
+            restored,
+        )
+
+        with self.assertRaisesRegex(ValueError, "three to five"):
+            validate_tcp_calibration_samples(raw_samples[:2])
+
+    def test_dashboard_uses_calibration_for_j1_limits_and_inverse_mapping(self):
+        dashboard = self.make_dashboard()
+        dashboard.j1_calibration = validate_j1_calibration(
+            [(-90, -82), (-45, -40), (0, 0), (45, 39), (90, 76)]
+        )
+        dashboard._ik_update_limits()
+
+        q = dashboard._ik_servo_to_q([22.5, 0, 0, 0])
+        servo = dashboard._ik_q_to_servo(q)
+
+        self.assertAlmostEqual(math.degrees(q[0]), 19.5)
+        self.assertAlmostEqual(servo[0], 22.5)
+        self.assertAlmostEqual(math.degrees(dashboard.ik.limits[0][0]), -82)
+        self.assertAlmostEqual(math.degrees(dashboard.ik.limits[0][1]), 76)
+
+        target_q = [math.radians(19.5), 0.2, -0.3, 0.1]
+        target = dashboard.ik.tool_point(target_q)
+        solved_q, message = dashboard.ik.solve(target, target_q)
+        self.assertEqual(message, "ok")
+        self.assertIsNotNone(solved_q)
+        if solved_q is not None:
+            servo_target = dashboard._ik_q_to_servo(solved_q)
+            recovered_q = dashboard._ik_servo_to_q(servo_target)
+            self.assertAlmostEqual(recovered_q[0], solved_q[0], places=6)
 
     def test_solver_returns_a_finite_boundary_for_a_reachable_z_slice(self):
         dashboard = self.make_dashboard()
@@ -136,6 +396,34 @@ class IKReachabilityBoundaryTests(unittest.TestCase):
             )
             self.assertTrue(inside, (x, y))
 
+    def test_camera_calibration_pose_uses_furthest_ik_valid_radius_at_100_mm(self):
+        dashboard = self.make_dashboard()
+        start_servo = [0.0, 0.0, 0.0, 0.0]
+
+        servo, radius = dashboard._camera_furthest_calibration_pose(start_servo)
+
+        self.assertIsNotNone(servo)
+        self.assertGreater(radius, 0.17)
+        origin_x, origin_y, _origin_z = dashboard.ik.origin
+        target = (origin_x + radius, origin_y, 0.1)
+        q, message = dashboard.ik.solve(
+            target, dashboard._ik_servo_to_q(start_servo)
+        )
+        self.assertEqual(message, "ok")
+        self.assertIsNotNone(q)
+        if q is not None:
+            self.assertAlmostEqual(dashboard.ik.tool_point(q)[2], 0.1, places=6)
+
+        farther_target = (
+            origin_x + radius + 0.001,
+            origin_y,
+            0.1,
+        )
+        farther_q, _message = dashboard.ik.solve(
+            farther_target, dashboard._ik_servo_to_q(start_servo)
+        )
+        self.assertIsNone(farther_q)
+
     def test_geometric_limit_is_a_larger_symmetric_reach_sector(self):
         dashboard = self.make_dashboard()
         plane_z = 0.05
@@ -159,6 +447,54 @@ class IKReachabilityBoundaryTests(unittest.TestCase):
 
 
 class CameraCoordinateMappingTests(unittest.TestCase):
+    def test_body_seam_heading_detection_is_symmetric_and_rejects_blank_frames(self):
+        origin = (RECTIFIED_WIDTH / 2, RECTIFIED_HEIGHT - 150)
+
+        def make_frame(expected_degrees, start_radius, end_radius):
+            frame = np.full((RECTIFIED_HEIGHT, RECTIFIED_WIDTH, 3), 125, dtype=np.uint8)
+            angle = math.radians(expected_degrees)
+            direction = (-math.sin(angle), -math.cos(angle))
+            normal = (-direction[1], direction[0])
+
+            def point(radius, offset):
+                return (
+                    round(origin[0] + radius * direction[0] + offset * normal[0]),
+                    round(origin[1] + radius * direction[1] + offset * normal[1]),
+                )
+
+            cv.fillConvexPoly(
+                frame,
+                np.array([
+                    point(start_radius, 0), point(end_radius, 0),
+                    point(end_radius, 35), point(start_radius, 35),
+                ]),
+                (245, 245, 245),
+            )
+            cv.fillConvexPoly(
+                frame,
+                np.array([
+                    point(start_radius, 0), point(end_radius, 0),
+                    point(end_radius, -35), point(start_radius, -35),
+                ]),
+                (20, 20, 20),
+            )
+            return frame
+
+        for expected_degrees in (-75, -35, 0, 40, 75):
+            for start_radius, end_radius in ((20, 200), (12, 80)):
+                with self.subTest(angle=expected_degrees, seam_length=end_radius - start_radius):
+                    frame = make_frame(expected_degrees, start_radius, end_radius)
+                    detected = detect_robot_body_seam_angle(frame, origin)
+
+                    self.assertIsNotNone(detected)
+                    if detected is not None:
+                        self.assertAlmostEqual(
+                            math.degrees(detected), expected_degrees, delta=2.0
+                        )
+
+        blank = np.full((RECTIFIED_HEIGHT, RECTIFIED_WIDTH, 3), 128, dtype=np.uint8)
+        self.assertIsNone(detect_robot_body_seam_angle(blank, origin))
+
     def test_disconnected_camera_stays_in_error_state_without_a_frame(self):
         class ClosedCapture:
             def isOpened(self):

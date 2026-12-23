@@ -55,6 +55,23 @@ def rectified_pixel_to_robot_mm(
     return axis_x * cosine - axis_y * sine, axis_x * sine + axis_y * cosine
 
 
+def validate_camera_origin_px(origin: object) -> tuple[float, float]:
+    if not isinstance(origin, (list, tuple)) or len(origin) != 2:
+        raise ValueError("Saved J1 origin must contain two pixel coordinates.")
+    try:
+        x, y = (float(value) for value in origin)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Saved J1 origin must contain numeric pixel coordinates.") from exc
+    if (
+        not math.isfinite(x)
+        or not math.isfinite(y)
+        or not 0 <= x < RECTIFIED_WIDTH
+        or not 0 <= y < RECTIFIED_HEIGHT
+    ):
+        raise ValueError("Saved J1 origin is outside the rectified camera frame.")
+    return x, y
+
+
 def robot_mm_to_rectified_pixel(
     x_mm: float, y_mm: float, origin: tuple[float, float], frame_angle_rad: float = 0.0
 ) -> tuple[float, float]:
@@ -66,6 +83,94 @@ def robot_mm_to_rectified_pixel(
     pixel_x = origin_x - axis_y * (RECTIFIED_WIDTH - 1) / ROBOT_VIEWPORT_WIDTH_MM
     pixel_y = origin_y - axis_x * (RECTIFIED_HEIGHT - 1) / ROBOT_VIEWPORT_HEIGHT_MM
     return pixel_x, pixel_y
+
+
+def detect_robot_body_seam_angle(
+    frame: np.ndarray, origin: tuple[float, float]
+) -> float | None:
+    """Estimate the outward J1 heading from the black/white body seam."""
+    if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
+        return None
+    gray = cv.cvtColor(cv.GaussianBlur(frame, (3, 3), 0), cv.COLOR_BGR2GRAY)
+    edges = cv.Canny(gray, 35, 110)
+    lines = cv.HoughLinesP(
+        edges, 1, np.pi / 360, threshold=18, minLineLength=30, maxLineGap=12
+    )
+    if lines is None:
+        return None
+
+    height, width = gray.shape
+    best_direction = None
+    best_score = float("-inf")
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
+        dx, dy = float(x2 - x1), float(y2 - y1)
+        length = math.hypot(dx, dy)
+        if length < 30:
+            continue
+        endpoint_distances = (
+            math.hypot(x1 - origin[0], y1 - origin[1]),
+            math.hypot(x2 - origin[0], y2 - origin[1]),
+        )
+        line_distance = abs(
+            dx / length * (origin[1] - y1) - dy / length * (origin[0] - x1)
+        )
+        if (
+            line_distance > 20
+            or min(endpoint_distances) > 60
+            or max(endpoint_distances) < 45
+        ):
+            continue
+
+        if endpoint_distances[0] <= endpoint_distances[1]:
+            near_x, near_y = float(x1), float(y1)
+            far_x, far_y = float(x2), float(y2)
+        else:
+            near_x, near_y = float(x2), float(y2)
+            far_x, far_y = float(x1), float(y1)
+        outward = ((far_x - near_x) / length, (far_y - near_y) / length)
+        normal = (-outward[1], outward[0])
+        near_distance = min(endpoint_distances)
+        start_distance = max(3.0, 15.0 - near_distance)
+        end_distance = min(length, 110.0 - near_distance)
+        if end_distance - start_distance < 22:
+            continue
+        sample_distances = np.linspace(start_distance, end_distance, 16)
+
+        contrast_scores = []
+        for offset in (5.0, 8.0, 11.0):
+            center_x = near_x + sample_distances * outward[0]
+            center_y = near_y + sample_distances * outward[1]
+            plus_x = np.rint(center_x + offset * normal[0]).astype(np.intp)
+            plus_y = np.rint(center_y + offset * normal[1]).astype(np.intp)
+            minus_x = np.rint(center_x - offset * normal[0]).astype(np.intp)
+            minus_y = np.rint(center_y - offset * normal[1]).astype(np.intp)
+            valid = (
+                (plus_x >= 0) & (plus_x < width) & (plus_y >= 0) & (plus_y < height)
+                & (minus_x >= 0) & (minus_x < width) & (minus_y >= 0) & (minus_y < height)
+            )
+            if np.count_nonzero(valid) < math.ceil(sample_distances.size * 0.75):
+                continue
+            contrast = (
+                gray[plus_y[valid], plus_x[valid]].astype(np.float32)
+                - gray[minus_y[valid], minus_x[valid]].astype(np.float32)
+            )
+            consistency = abs(float(np.mean(contrast)))
+            support = np.count_nonzero(np.abs(contrast) >= 30) / contrast.size
+            contrast_scores.append(consistency * support)
+        if not contrast_scores:
+            continue
+        contrast_score = max(contrast_scores)
+        if contrast_score < 25:
+            continue
+        score = contrast_score + length * 0.25 - line_distance * 2
+        if score > best_score:
+            best_score, best_direction = score, outward
+
+    if best_direction is None:
+        return None
+    pixel_dx, pixel_dy = best_direction
+    axis_x, axis_y = -pixel_dy, -pixel_dx
+    return math.atan2(axis_y, axis_x)
 
 
 def encode_rgb_ppm(frame: np.ndarray) -> bytes | None:
@@ -409,6 +514,11 @@ class RobotCameraPicker:
         if math.hypot(axis_x, axis_y) < 40:
             return None
         self.frame_angle_rad = -math.atan2(axis_y, axis_x)
+        self.selected = None
+        return self.frame_angle_rad
+
+    def calibrate_frame_heading(self, raw_heading_rad: float) -> float:
+        self.frame_angle_rad = -raw_heading_rad
         self.selected = None
         return self.frame_angle_rad
 
