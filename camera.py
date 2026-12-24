@@ -85,6 +85,155 @@ def robot_mm_to_rectified_pixel(
     return pixel_x, pixel_y
 
 
+@dataclass(frozen=True)
+class DetectedObject:
+    """A non-white blob segmented from the white work-table surface."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+    area: float
+    center_x: float
+    center_y: float
+
+
+OBJECT_WHITE_SATURATION_MAX = 70
+OBJECT_WHITE_VALUE_MIN = 145
+OBJECT_MIN_AREA_FRACTION = 0.0008
+OBJECT_MAX_AREA_FRACTION = 0.35
+OBJECT_MAX_COUNT = 16
+OBJECT_BORDER_MARGIN_FRACTION = 0.006
+
+
+def detect_workspace_objects(
+    frame: np.ndarray,
+    *,
+    white_saturation_max: int = OBJECT_WHITE_SATURATION_MAX,
+    white_value_min: int = OBJECT_WHITE_VALUE_MIN,
+    min_area_fraction: float = OBJECT_MIN_AREA_FRACTION,
+    max_area_fraction: float = OBJECT_MAX_AREA_FRACTION,
+    max_objects: int = OBJECT_MAX_COUNT,
+    exclude_mask: np.ndarray | None = None,
+) -> list[DetectedObject]:
+    """Segment non-white objects lying on the white work-table surface.
+
+    The rectified camera frame is assumed to be the white board, so any pixel
+    that is coloured (high saturation) or dark (low value) is treated as
+    object area on a white background.  ``exclude_mask`` (same HxW shape) can
+    zero out known non-object areas such as the robot arm.  Returns the
+    detected blobs ordered from largest to smallest.
+    """
+    if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
+        return []
+    height, width = frame.shape[:2]
+    if height < 4 or width < 4:
+        return []
+
+    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+    saturation = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    object_mask = (
+        (saturation > white_saturation_max) | (value < white_value_min)
+    ).astype(np.uint8) * 255
+
+    margin = max(2, round(min(height, width) * OBJECT_BORDER_MARGIN_FRACTION))
+    object_mask[:margin, :] = 0
+    object_mask[-margin:, :] = 0
+    object_mask[:, :margin] = 0
+    object_mask[:, -margin:] = 0
+    if exclude_mask is not None and exclude_mask.shape[:2] == object_mask.shape:
+        object_mask[exclude_mask > 0] = 0
+
+    kernel_size = max(3, round(min(height, width) * 0.008) | 1)
+    kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    cleaned = cv.morphologyEx(object_mask, cv.MORPH_OPEN, kernel, iterations=1)
+    cleaned = cv.morphologyEx(cleaned, cv.MORPH_CLOSE, kernel, iterations=2)
+
+    contours, _hierarchy = cv.findContours(
+        cleaned, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE
+    )
+    frame_area = float(height * width)
+    min_area = max(1.0, frame_area * min_area_fraction)
+    max_area = frame_area * max_area_fraction
+
+    objects: list[DetectedObject] = []
+    for contour in contours:
+        area = float(cv.contourArea(contour))
+        if area < min_area or area > max_area:
+            continue
+        x, y, w, h = cv.boundingRect(contour)
+        moments = cv.moments(contour)
+        if moments["m00"] > 1e-6:
+            center_x = moments["m10"] / moments["m00"]
+            center_y = moments["m01"] / moments["m00"]
+        else:
+            center_x = x + w / 2.0
+            center_y = y + h / 2.0
+        objects.append(
+            DetectedObject(x, y, w, h, area, float(center_x), float(center_y))
+        )
+
+    objects.sort(key=lambda obj: obj.area, reverse=True)
+    return objects[:max_objects]
+
+
+def _draw_tick(
+    display: np.ndarray,
+    center_x: float,
+    center_y: float,
+    width: float,
+    height: float,
+) -> None:
+    span = max(width, height)
+    size = max(7.0, min(22.0, span * 0.32)) if span > 0 else 12.0
+    points = np.array(
+        [
+            [center_x - size, center_y + size * 0.05],
+            [center_x - size * 0.2, center_y + size * 0.85],
+            [center_x + size, center_y - size * 0.75],
+        ],
+        dtype=np.int32,
+    )
+    cv.polylines(display, [points], False, (0, 255, 0), 3, cv.LINE_AA)
+
+
+def draw_object_detections(
+    display: np.ndarray,
+    objects: list[DetectedObject],
+    picked_index: int | None = None,
+    picked_center: tuple[float, float] | None = None,
+) -> np.ndarray:
+    """Draw bounding boxes for detected objects and a tick on the picked one."""
+    for index, obj in enumerate(objects):
+        picked = picked_index == index
+        color = (0, 190, 0) if picked else (0, 200, 255)
+        cv.rectangle(
+            display,
+            (obj.x, obj.y),
+            (obj.x + obj.width, obj.y + obj.height),
+            color,
+            2 if picked else 1,
+            cv.LINE_AA,
+        )
+        cv.putText(
+            display,
+            f"#{index + 1}",
+            (obj.x, max(14, obj.y - 6)),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            color,
+            1,
+            cv.LINE_AA,
+        )
+        if picked:
+            _draw_tick(display, obj.center_x, obj.center_y, obj.width, obj.height)
+
+    if picked_center is not None and picked_index is None:
+        _draw_tick(display, picked_center[0], picked_center[1], 0, 0)
+    return display
+
+
 def detect_robot_body_seam_angle(
     frame: np.ndarray, origin: tuple[float, float]
 ) -> float | None:

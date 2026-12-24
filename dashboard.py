@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
 import queue
@@ -12,13 +13,19 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 import cv2 as cv
+import numpy as np
 
 from camera import (
+    RECTIFIED_WIDTH,
+    ROBOT_VIEWPORT_WIDTH_MM,
     RobotCameraPicker,
     RectifiedCameraFeed,
     detect_robot_body_seam_angle,
+    detect_workspace_objects,
+    draw_object_detections,
     encode_rgb_ppm,
     rectified_pixel_to_robot_mm,
+    robot_mm_to_rectified_pixel,
     validate_camera_origin_px,
 )
 from comm import SerialLink, list_ports
@@ -26,6 +33,7 @@ from common import (
     ACK_TIMEOUT_S,
     APP_TITLE,
     CONFIG_PATH,
+    CommandError,
     DEFAULT_BAUD,
     DEFAULT_GRIPPER_CLOSE_DEG,
     DEFAULT_GRIPPER_MAX_DEG,
@@ -79,6 +87,11 @@ J1_CALIBRATION_REACH_STEP_M = 0.001
 TCP_CALIBRATION_MIN_SAMPLES = 3
 TCP_CALIBRATION_MAX_SAMPLES = 5
 TCP_CALIBRATION_MIN_POSE_CHANGE_DEG = 8.0
+ROBOT_EXCLUSION_ARM_RADIUS_MM = 60.0
+ROBOT_EXCLUSION_BASE_RADIUS_MM = 75.0
+GRIP_SETTLE_WAIT_S = 0.4
+# Auto-detect mode parks at this joint pose before and after each move.
+CAMERA_HOME_SERVO_DEG = (0.0, -90.0, 90.0, -80.0)
 
 
 class RobotDashboard:
@@ -120,6 +133,16 @@ class RobotDashboard:
         self.gripper_close_deg = DEFAULT_GRIPPER_CLOSE_DEG
         self.gripper_level_var = tk.DoubleVar(value=0.0)  # 0 = open/release, 100 = close command
         self.camera_grip_mode_var = tk.BooleanVar(value=False)
+        self.camera_pick_mode_var = tk.StringVar(value="manual")
+        self._detected_objects: list = []
+        self._detected_objects_at = 0.0
+        self._picked_object = None
+        self._deposit_box_px: tuple[int, int, int, int] | None = None
+        self._deposit_drag_start: tuple[int, int] | None = None
+        self._deposit_drag_current: tuple[int, int] | None = None
+        self._deposit_drag_canvas: tuple[int, int] | None = None
+        self._camera_pick_place_active = False
+        self._camera_home_sequence_active = False
         self.grip_clearance_mm = 10.0
         self.grip_clearance_var = tk.StringVar(value="10")
         self.gripper_open_var = tk.DoubleVar(value=self.gripper_open_deg)
@@ -389,7 +412,7 @@ class RobotDashboard:
 
     def _build_camera_tab(self, tab: ttk.Frame) -> None:
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(2, weight=1)
+        tab.rowconfigure(3, weight=1)
         controls = ttk.Frame(tab)
         controls.grid(row=0, column=0, sticky="ew", pady=(0, 5))
         self.camera_start_btn = ttk.Button(controls, text="Start camera", command=self._camera_start)
@@ -428,8 +451,32 @@ class RobotDashboard:
             increment=10, width=6, textvariable=self.ik_speed_var
         ).pack(side="left")
 
+        detect_controls = ttk.LabelFrame(tab, text="Object pick mode", padding=(5, 3))
+        detect_controls.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        ttk.Radiobutton(
+            detect_controls,
+            text="Manual pick",
+            variable=self.camera_pick_mode_var,
+            value="manual",
+            command=self._camera_pick_mode_changed,
+        ).pack(side="left", padx=3)
+        ttk.Radiobutton(
+            detect_controls,
+            text="Auto-detect objects",
+            variable=self.camera_pick_mode_var,
+            value="auto",
+            command=self._camera_pick_mode_changed,
+        ).pack(side="left", padx=3)
+        ttk.Label(
+            detect_controls,
+            text="White board = background; non-white objects are marked (robot excluded). "
+                 "Click an object to pick it (✓). Drag a rectangle to define the deposit zone, "
+                 "then press Enter to pick & place.",
+            foreground="#667085",
+        ).pack(side="left", padx=8)
+
         grip_controls = ttk.LabelFrame(tab, text="J5 Grip", padding=(5, 3))
-        grip_controls.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        grip_controls.grid(row=2, column=0, sticky="ew", pady=(0, 5))
         self.camera_grip_open_btn = ttk.Button(
             grip_controls,
             text="OPEN",
@@ -473,7 +520,7 @@ class RobotDashboard:
         ).pack(side="left", padx=8)
 
         status = ttk.Frame(tab)
-        status.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        status.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         ttk.Label(status, textvariable=self.camera_feed_status_var).pack(anchor="w")
         self.camera_progress = ttk.Progressbar(
             status, mode="indeterminate", length=110, maximum=100
@@ -492,10 +539,12 @@ class RobotDashboard:
         self.camera_canvas = tk.Canvas(
             tab, highlightthickness=0, background="#101828", cursor="crosshair"
         )
-        self.camera_canvas.grid(row=2, column=0, sticky="nsew")
+        self.camera_canvas.grid(row=3, column=0, sticky="nsew")
         self.camera_canvas.bind("<Configure>", self._camera_canvas_configured)
         self.camera_canvas.bind("<Button-1>", self._camera_canvas_pick)
         self.camera_canvas.bind("<Button-3>", self._camera_canvas_pick)
+        self.camera_canvas.bind("<B1-Motion>", self._camera_canvas_drag)
+        self.camera_canvas.bind("<ButtonRelease-1>", self._camera_canvas_release)
         self.camera_canvas.bind("<Return>", self._ik_2d_return)
         self._camera_update_gripper_buttons()
 
@@ -863,9 +912,22 @@ class RobotDashboard:
                 plane_z_mm,
                 self._ik_2d_geometric_boundary_segments,
             )
+            if self._camera_auto_detect_enabled():
+                self._camera_update_detections(frame)
+                if self._detected_objects:
+                    frame = draw_object_detections(
+                        frame.copy(),
+                        self._detected_objects,
+                        self._picked_detection_index(),
+                        self._picked_center(),
+                    )
             if self.camera_picker.origin is not None:
                 tcp = self._ik_tcp()
                 frame = self.camera_picker.draw(frame, (tcp[0] * 1000, tcp[1] * 1000))
+            if self._camera_auto_detect_enabled() and (
+                self._deposit_box_px is not None or self._deposit_drag_start is not None
+            ):
+                frame = self._draw_deposit_overlay(frame)
 
         source_height, source_width = frame.shape[:2]
         scale = min(width / source_width, height / source_height)
@@ -1465,6 +1527,12 @@ class RobotDashboard:
                 )
         elif self.camera_picker.origin is None:
             self.camera_action_status_var.set("Calibrate the J1 origin before selecting a target.")
+        elif self._camera_auto_detect_enabled():
+            # Start a drag: a small movement counts as a pick click, a drag draws
+            # the deposit rectangle. Resolved on ButtonRelease.
+            self._deposit_drag_start = (x, y)
+            self._deposit_drag_current = (x, y)
+            self._deposit_drag_canvas = (event.x, event.y)
         else:
             self.camera_picker.on_mouse(cv.EVENT_LBUTTONDOWN, x, y, 0, None)
             if self.camera_picker.selected is not None:
@@ -1485,10 +1553,237 @@ class RobotDashboard:
         self.camera_canvas.focus_set()
         self._render_camera_frame()
 
+    def _camera_canvas_drag(self, event) -> None:
+        if not self._camera_auto_detect_enabled() or self._deposit_drag_start is None:
+            return
+        point = self._camera_canvas_to_source(event)
+        if point is None:
+            return
+        self._deposit_drag_current = point
+        self._render_camera_frame()
+
+    def _camera_canvas_release(self, event) -> None:
+        start = self._deposit_drag_start
+        start_canvas = self._deposit_drag_canvas
+        if not self._camera_auto_detect_enabled() or start is None:
+            self._deposit_drag_start = None
+            self._deposit_drag_current = None
+            self._deposit_drag_canvas = None
+            return
+        point = self._camera_canvas_to_source(event)
+        moved = start_canvas is not None and (
+            abs(event.x - start_canvas[0]) >= 8 or abs(event.y - start_canvas[1]) >= 8
+        )
+        if moved and point is not None:
+            x1, y1 = start
+            x2, y2 = point
+            box = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+            if box[2] - box[0] < 6 or box[3] - box[1] < 6:
+                self._deposit_box_px = None
+                self.camera_action_status_var.set(
+                    "Deposit box is too small; drag a larger rectangle."
+                )
+            else:
+                self._deposit_box_px = box
+                self.camera_action_status_var.set(
+                    "Deposit zone set. Pick an object (click it), then press Enter to pick & place."
+                )
+        else:
+            self._camera_auto_detect_pick(start[0], start[1])
+        self._deposit_drag_start = None
+        self._deposit_drag_current = None
+        self._deposit_drag_canvas = None
+        self.camera_canvas.focus_set()
+        self._render_camera_frame()
+
+    # ---------------------------------------------------- object auto-detection
+    def _camera_auto_detect_enabled(self) -> bool:
+        var = getattr(self, "camera_pick_mode_var", None)
+        return var is not None and var.get() == "auto"
+
+    def _camera_pick_mode_changed(self) -> None:
+        self._picked_object = None
+        self._detected_objects = []
+        self._detected_objects_at = 0.0
+        self._deposit_box_px = None
+        self._deposit_drag_start = None
+        self._deposit_drag_current = None
+        self._deposit_drag_canvas = None
+        self.camera_picker.selected = None
+        self.ik_2d_target_selected = False
+        if self._camera_auto_detect_enabled():
+            self.camera_action_status_var.set(
+                "Auto-detect on: non-white objects are marked. Click an object to pick it, "
+                "drag to draw a deposit zone, then press Enter to pick & place."
+            )
+            self._camera_go_home()
+        else:
+            self.camera_action_status_var.set("Manual pick: left-click a target, Enter moves.")
+        self._render_camera_frame()
+
+    def _camera_update_detections(self, frame) -> None:
+        now = time.monotonic()
+        if now - self._detected_objects_at < 0.2:
+            return
+        self._detected_objects_at = now
+        exclude_mask = self._camera_robot_exclusion_mask(frame.shape)
+        self._detected_objects = detect_workspace_objects(
+            frame, exclude_mask=exclude_mask
+        )
+
+    def _camera_robot_exclusion_mask(self, frame_shape) -> np.ndarray | None:
+        """Mask the robot base and arm so it is never detected as an object."""
+        origin = self.camera_picker.origin
+        if origin is None:
+            return None
+        try:
+            points = self.ik.fk(self._ik_current_q())
+        except Exception:
+            return None
+        if not points:
+            return None
+        mask = np.zeros(frame_shape[:2], dtype=np.uint8)
+        pixels: list[tuple[int, int]] = []
+        for x_m, y_m, _z_m in points:
+            px, py = robot_mm_to_rectified_pixel(
+                x_m * 1000.0, y_m * 1000.0, origin, self.camera_picker.frame_angle_rad
+            )
+            pixels.append((int(round(px)), int(round(py))))
+        px_per_mm = (RECTIFIED_WIDTH - 1) / ROBOT_VIEWPORT_WIDTH_MM
+        arm_px = max(2, int(round(ROBOT_EXCLUSION_ARM_RADIUS_MM * px_per_mm)))
+        base_px = max(2, int(round(ROBOT_EXCLUSION_BASE_RADIUS_MM * px_per_mm)))
+        origin_px = (int(round(origin[0])), int(round(origin[1])))
+        cv.circle(mask, origin_px, base_px, 255, -1)
+        for start, end in zip(pixels[1:-1], pixels[2:]):
+            cv.line(mask, start, end, 255, thickness=arm_px * 2, lineType=cv.LINE_AA)
+        cv.circle(mask, pixels[-1], arm_px, 255, -1)
+        return mask
+
+    def _draw_deposit_overlay(self, frame):
+        display = frame
+        box = self._deposit_box_px
+        if box is not None:
+            x1, y1, x2, y2 = box
+            cv.rectangle(display, (x1, y1), (x2, y2), (255, 0, 255), 2, cv.LINE_AA)
+            cv.putText(
+                display, "Deposit", (x1, max(14, y1 - 6)),
+                cv.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2, cv.LINE_AA,
+            )
+            cv.drawMarker(
+                display, ((x1 + x2) // 2, (y1 + y2) // 2),
+                (255, 0, 255), cv.MARKER_CROSS, 16, 2,
+            )
+        if self._deposit_drag_start is not None and self._deposit_drag_current is not None:
+            x1, y1 = self._deposit_drag_start
+            x2, y2 = self._deposit_drag_current
+            cv.rectangle(
+                display, (min(x1, x2), min(y1, y2)), (max(x1, x2), max(y1, y2)),
+                (255, 255, 0), 1, cv.LINE_AA,
+            )
+        return display
+
+    def _camera_canvas_to_source(self, event) -> tuple[int, int] | None:
+        region = self._camera_image_region
+        if region is None or not self.camera_picker.active:
+            return None
+        image_x, image_y, image_width, image_height, source_width, source_height = region
+        if not (
+            image_x <= event.x < image_x + image_width
+            and image_y <= event.y < image_y + image_height
+        ):
+            return None
+        x = min(source_width - 1, max(0, round((event.x - image_x) * source_width / image_width)))
+        y = min(source_height - 1, max(0, round((event.y - image_y) * source_height / image_height)))
+        return x, y
+
+    def _picked_detection_index(self) -> int | None:
+        picked = self._picked_object
+        if picked is None:
+            return None
+        best_index = None
+        best_distance = None
+        for index, obj in enumerate(self._detected_objects):
+            distance = math.hypot(
+                obj.center_x - picked.center_x, obj.center_y - picked.center_y
+            )
+            tolerance = max(obj.width, obj.height, 24) * 0.75
+            if distance <= tolerance and (best_distance is None or distance < best_distance):
+                best_index = index
+                best_distance = distance
+        return best_index
+
+    def _picked_center(self) -> tuple[float, float] | None:
+        picked = self._picked_object
+        if picked is None or self._picked_detection_index() is not None:
+            return None
+        return (picked.center_x, picked.center_y)
+
+    def _camera_auto_detect_pick(self, x: int, y: int) -> None:
+        if self.camera_picker.origin is None:
+            self.camera_action_status_var.set("Calibrate the J1 origin before picking an object.")
+            return
+        self._picked_object = None
+        self.camera_picker.selected = None
+        self.ik_2d_target_selected = False
+        objects = self._detected_objects
+        if not objects:
+            self.camera_action_status_var.set("No objects detected on the table yet.")
+            return
+        chosen_index = None
+        chosen = None
+        best_score = None
+        for index, obj in enumerate(objects):
+            distance = math.hypot(obj.center_x - x, obj.center_y - y)
+            inside = obj.x <= x <= obj.x + obj.width and obj.y <= y <= obj.y + obj.height
+            score = distance if inside else distance + 1e6
+            if best_score is None or score < best_score:
+                best_score = score
+                chosen = obj
+                chosen_index = index
+        if chosen is None or chosen_index is None:
+            return
+        near = (
+            chosen.x - 12 <= x <= chosen.x + chosen.width + 12
+            and chosen.y - 12 <= y <= chosen.y + chosen.height + 12
+        )
+        if not near:
+            self.camera_action_status_var.set("Click on a detected object to pick it.")
+            return
+        plane_z_mm = self._ik_2d_height_mm()
+        if plane_z_mm is None:
+            self.camera_action_status_var.set("Z plane must be a finite value in millimetres.")
+            return
+        target_x, target_y = rectified_pixel_to_robot_mm(
+            chosen.center_x,
+            chosen.center_y,
+            self.camera_picker.origin,
+            self.camera_picker.frame_angle_rad,
+        )
+        self._picked_object = chosen
+        self.camera_picker.selected = (
+            round(chosen.center_x), round(chosen.center_y), target_x, target_y
+        )
+        self.ik_2d_target_selected = True
+        for var, value in zip(self.ik_goto_vars, (target_x, target_y, plane_z_mm)):
+            var.set(f"{value:.1f}")
+        if self._deposit_box_px is not None:
+            prompt = "press Enter to pick & place into the deposit zone"
+        else:
+            prompt = "press Enter to move (grip approach)"
+        self.camera_action_status_var.set(
+            f"Object #{chosen_index + 1} picked at X={target_x:.1f}, Y={target_y:.1f}, "
+            f"Z={plane_z_mm:.1f} mm · {prompt}."
+        )
+
     def _camera_clear_target(self) -> None:
         self.camera_picker.selected = None
         self.ik_2d_target_selected = False
-        self.camera_action_status_var.set("Camera target cleared.")
+        self._picked_object = None
+        self._deposit_box_px = None
+        self._deposit_drag_start = None
+        self._deposit_drag_current = None
+        self._deposit_drag_canvas = None
+        self.camera_action_status_var.set("Camera target and deposit zone cleared.")
         self._render_camera_frame()
 
     def _camera_move_target(self) -> None:
@@ -1501,8 +1796,18 @@ class RobotDashboard:
             self.camera_action_status_var.set("Z plane must be a finite value in millimetres.")
             return
         target_x, target_y = selected[2], selected[3]
+        target_mm = (target_x, target_y, plane_z_mm)
+        if self._camera_auto_detect_enabled():
+            deposit_mm = self._camera_deposit_center_mm(plane_z_mm)
+            if deposit_mm is not None:
+                self._camera_pick_and_place_pick(
+                    target_mm, deposit_mm, home_cycle=True
+                )
+            else:
+                self._camera_grip_pick(target_mm, home_cycle=True)
+            return
         if self.camera_grip_mode_var.get():
-            self._camera_grip_pick((target_x, target_y, plane_z_mm))
+            self._camera_grip_pick(target_mm)
             return
         self.camera_action_status_var.set(
             f"Checking camera target X={target_x:.1f}, Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
@@ -1513,31 +1818,38 @@ class RobotDashboard:
         )
         self.camera_action_status_var.set(self.ik_status_var.get())
 
-    def _camera_grip_instructions(
-        self, target_mm: tuple[float, float, float], speed_percent: int
-    ) -> tuple[list[Instruction], float]:
-        current_servo = self._ik_current_servo()
-        current_q = self._ik_servo_to_q(current_servo)
-        current_tcp = self.ik.tool_point(current_q)
-        target = tuple(value / 1000 for value in target_mm)
-        clearance_m = self.grip_clearance_mm / 1000
-        route_z = max(current_tcp[2], target[2]) + clearance_m
-        phases = (
-            ("lift", (current_tcp[0], current_tcp[1], route_z)),
-            ("travel", (target[0], target[1], route_z)),
-            ("lower", target),
+    def _camera_deposit_center_mm(
+        self, plane_z_mm: float
+    ) -> tuple[float, float, float] | None:
+        box = self._deposit_box_px
+        origin = self.camera_picker.origin
+        if box is None or origin is None:
+            return None
+        center_x = (box[0] + box[2]) / 2.0
+        center_y = (box[1] + box[3]) / 2.0
+        deposit_x, deposit_y = rectified_pixel_to_robot_mm(
+            center_x, center_y, origin, self.camera_picker.frame_angle_rad
         )
-        expected_pitch = self.ik.level + self.ik.trim
-        instructions = []
-        previous_servo = current_servo
-        previous_q = current_q
-        final_q = None
+        return deposit_x, deposit_y, plane_z_mm
+
+    def _camera_ik_route(
+        self,
+        phases: list[tuple[str, tuple[float, float, float]]],
+        speed_percent: int,
+        start_servo: list,
+        start_q: list,
+    ) -> tuple[list[Instruction], list, list, float]:
+        """Solve a sequence of Cartesian points into direct MOVE instructions."""
+        instructions: list[Instruction] = []
+        previous_servo = list(start_servo)
+        previous_q = list(start_q)
+        final_q = list(start_q)
         max_jump = 0.0
         for phase, point in phases:
             q, message = self.ik.solve(point, previous_q)
             if q is None:
                 raise ValueError(
-                    f"{phase.capitalize()} point is not IK-reachable "
+                    f"{phase} point is not IK-reachable "
                     f"({point[0] * 1000:.1f}, {point[1] * 1000:.1f}, "
                     f"{point[2] * 1000:.1f}) mm: {message}."
                 )
@@ -1556,22 +1868,147 @@ class RobotDashboard:
                 previous_servo = servo
             previous_q = q
             final_q = q
+        return instructions, previous_servo, final_q, max_jump
 
-        if final_q is None:
-            raise ValueError("Could not solve the grip route.")
+    @staticmethod
+    def _camera_gripper_instruction(angle_deg: float) -> Instruction:
+        angle = round(float(angle_deg), 1) + 0.0
+        return Instruction("move", f"J5 {angle:g}", {5: angle})
+
+    @staticmethod
+    def _camera_home_servo() -> list[float]:
+        return [float(value) for value in CAMERA_HOME_SERVO_DEG]
+
+    def _camera_home_instruction(self, speed_percent: int) -> Instruction:
+        servo = self._camera_home_servo()
+        return Instruction(
+            "move",
+            self._ik_move_command(servo, speed_percent),
+            {index + 1: value for index, value in enumerate(servo)},
+            speed_percent=speed_percent,
+        )
+
+    def _camera_grip_instructions(
+        self,
+        target_mm: tuple[float, float, float],
+        speed_percent: int,
+        home_cycle: bool = False,
+    ) -> tuple[list[Instruction], float]:
+        if home_cycle:
+            current_servo = self._camera_home_servo()
+        else:
+            current_servo = self._ik_current_servo()
+        current_q = self._ik_servo_to_q(current_servo)
+        current_tcp = self.ik.tool_point(current_q)
+        target = tuple(value / 1000 for value in target_mm)
+        clearance_m = self.grip_clearance_mm / 1000
+        if home_cycle:
+            # The home pose is a folded, high configuration: don't lift above it
+            # (that point is outside the reachable workspace). Travel at the
+            # target height + clearance instead.
+            route_z = target[2] + clearance_m
+            phases = [
+                ("Travel", (target[0], target[1], route_z)),
+                ("Lower", target),
+            ]
+        else:
+            route_z = max(current_tcp[2], target[2]) + clearance_m
+            phases = [
+                ("Lift", (current_tcp[0], current_tcp[1], route_z)),
+                ("Travel", (target[0], target[1], route_z)),
+                ("Lower", target),
+            ]
+        instructions, _servo, final_q, max_jump = self._camera_ik_route(
+            phases, speed_percent, current_servo, current_q
+        )
+        expected_pitch = self.ik.level + self.ik.trim
         if abs(self.ik.hand_pitch(final_q) - expected_pitch) > 1e-6:
             raise ValueError("IK did not preserve the configured tool pitch at the picked point.")
+        if home_cycle:
+            home = self._camera_home_instruction(speed_percent)
+            instructions = [home, *instructions, home]
         return instructions, max_jump
 
-    def _camera_grip_pick(self, target_mm: tuple[float, float, float]) -> None:
-        if not self.camera_feed.connected:
-            self.camera_action_status_var.set("Start the camera before using grip mode.")
+    def _camera_pick_and_place_instructions(
+        self,
+        pick_mm: tuple[float, float, float],
+        deposit_mm: tuple[float, float, float],
+        speed_percent: int,
+        home_cycle: bool = False,
+    ) -> tuple[list[Instruction], float]:
+        if home_cycle:
+            current_servo = self._camera_home_servo()
+        else:
+            current_servo = self._ik_current_servo()
+        current_q = self._ik_servo_to_q(current_servo)
+        current_tcp = self.ik.tool_point(current_q)
+        pick = tuple(value / 1000 for value in pick_mm)
+        deposit = tuple(value / 1000 for value in deposit_mm)
+        clearance_m = self.grip_clearance_mm / 1000
+        if home_cycle:
+            # The home pose is folded and high; lifting above it leaves the
+            # reachable workspace. Travel at pick/deposit height + clearance.
+            route_z = max(pick[2], deposit[2]) + clearance_m
+            pick_phases = [
+                ("Pick travel", (pick[0], pick[1], route_z)),
+                ("Pick lower", pick),
+            ]
+        else:
+            route_z = max(current_tcp[2], pick[2], deposit[2]) + clearance_m
+            pick_phases = [
+                ("Pick lift", (current_tcp[0], current_tcp[1], route_z)),
+                ("Pick travel", (pick[0], pick[1], route_z)),
+                ("Pick lower", pick),
+            ]
+
+        instructions, servo, q, max_jump = self._camera_ik_route(
+            pick_phases,
+            speed_percent, current_servo, current_q,
+        )
+        instructions.append(self._camera_gripper_instruction(self.gripper_close_deg))
+        instructions.append(Instruction(
+            "wait", f"WAIT {GRIP_SETTLE_WAIT_S:g}", seconds=GRIP_SETTLE_WAIT_S
+        ))
+
+        more, servo, q, jump = self._camera_ik_route(
+            [
+                ("Carry lift", (pick[0], pick[1], route_z)),
+                ("Carry travel", (deposit[0], deposit[1], route_z)),
+                ("Deposit lower", deposit),
+            ],
+            speed_percent, servo, q,
+        )
+        instructions.extend(more)
+        max_jump = max(max_jump, jump)
+        instructions.append(self._camera_gripper_instruction(self.gripper_open_deg))
+        instructions.append(Instruction(
+            "wait", f"WAIT {GRIP_SETTLE_WAIT_S:g}", seconds=GRIP_SETTLE_WAIT_S
+        ))
+
+        more, servo, q, jump = self._camera_ik_route(
+            [("Retreat lift", (deposit[0], deposit[1], route_z))],
+            speed_percent, servo, q,
+        )
+        instructions.extend(more)
+        max_jump = max(max_jump, jump)
+
+        expected_pitch = self.ik.level + self.ik.trim
+        if abs(self.ik.hand_pitch(q) - expected_pitch) > 1e-6:
+            raise ValueError(
+                "IK did not preserve the configured tool pitch along the pick-and-place route."
+            )
+        if home_cycle:
+            home = self._camera_home_instruction(speed_percent)
+            instructions = [home, *instructions, home]
+        return instructions, max_jump
+
+    def _camera_go_home(self) -> None:
+        """Move the arm to the auto-detect home pose (J1=0,J2=-90,J3=90,J4=-80)."""
+        if self.emergency_latched:
+            self.camera_action_status_var.set("Home move blocked by the active E-stop.")
             return
         if self._camera_calibrating_tcp or self._camera_j1_calibration_active:
-            self.camera_action_status_var.set("Finish camera calibration before using grip mode.")
-            return
-        if self.emergency_latched:
-            self.camera_action_status_var.set("Grip mode is blocked by the active E-stop.")
+            self.camera_action_status_var.set("Finish camera calibration before moving home.")
             return
         if self.cycle_thread is not None and self.cycle_thread.is_alive():
             self.camera_action_status_var.set("Wait for the current robot sequence to finish.")
@@ -1580,20 +2017,61 @@ class RobotDashboard:
             not self.serial_link.connected or not self.hardware_armed
         ):
             self.camera_action_status_var.set(
-                "Connect the ESP32 and ARM the servos, or enable dry-run to test the grip route."
+                "Connect the ESP32 and ARM the servos, or enable dry-run, to move home."
             )
             return
         speed_percent = self._ik_speed_percent()
         if speed_percent is None:
             self.camera_action_status_var.set(
-                "IK speed must be a valid integer before using grip mode."
+                "IK speed must be a valid integer before moving home."
             )
             return
+        instruction = self._camera_home_instruction(speed_percent)
+        self.camera_action_status_var.set(
+            f"Auto-detect homing: J1=0, J2=-90, J3=90, J4=-80 at {speed_percent}% speed."
+        )
+        self._camera_home_sequence_active = True
+        self.start_cycle([instruction], repeat=False)
+
+    def _camera_prepare_sequence(self) -> int | None:
+        if not self.camera_feed.connected:
+            self.camera_action_status_var.set("Start the camera before using this mode.")
+            return None
+        if self._camera_calibrating_tcp or self._camera_j1_calibration_active:
+            self.camera_action_status_var.set("Finish camera calibration before using this mode.")
+            return None
+        if self.emergency_latched:
+            self.camera_action_status_var.set("Mode is blocked by the active E-stop.")
+            return None
+        if self.cycle_thread is not None and self.cycle_thread.is_alive():
+            self.camera_action_status_var.set("Wait for the current robot sequence to finish.")
+            return None
+        if not self.dry_run_var.get() and (
+            not self.serial_link.connected or not self.hardware_armed
+        ):
+            self.camera_action_status_var.set(
+                "Connect the ESP32 and ARM the servos, or enable dry-run to test the route."
+            )
+            return None
+        speed_percent = self._ik_speed_percent()
+        if speed_percent is None:
+            self.camera_action_status_var.set(
+                "IK speed must be a valid integer before moving."
+            )
+            return None
         if not self._camera_commit_grip_clearance():
+            return None
+        return speed_percent
+
+    def _camera_grip_pick(
+        self, target_mm: tuple[float, float, float], home_cycle: bool = False
+    ) -> None:
+        speed_percent = self._camera_prepare_sequence()
+        if speed_percent is None:
             return
         try:
             instructions, max_jump = self._camera_grip_instructions(
-                target_mm, speed_percent
+                target_mm, speed_percent, home_cycle=home_cycle
             )
         except ValueError as exc:
             self.camera_action_status_var.set(f"Grip route rejected: {exc}")
@@ -1602,20 +2080,68 @@ class RobotDashboard:
             self.camera_action_status_var.set("Grip route contains no movement.")
             return
 
-        if max_jump > IK_PATH_JUMP_WARN_DEG and not messagebox.askokcancel(
-            "Grip mode",
-            f"A grip move changes a joint by up to {max_jump:.0f}°. Continue?",
-            parent=self.camera_tab,
+        auto = self._camera_auto_detect_enabled()
+        if (
+            not auto
+            and max_jump > IK_PATH_JUMP_WARN_DEG
+            and not messagebox.askokcancel(
+                "Grip mode",
+                f"A grip move changes a joint by up to {max_jump:.0f}°. Continue?",
+                parent=self.camera_tab,
+            )
         ):
             self.camera_action_status_var.set("Grip route cancelled.")
             return
 
+        home_note = " (home → move → home)" if home_cycle else ""
         self.camera_action_status_var.set(
             f"Grip mode: three direct IK moves at {speed_percent}% speed "
-            f"(lift, travel, lower to Z={target_mm[2]:.1f} mm)."
+            f"(lift, travel, lower to Z={target_mm[2]:.1f} mm){home_note}."
         )
         self._camera_grip_sequence_active = True
-        self.start_cycle(instructions)
+        self.start_cycle(instructions, repeat=False)
+
+    def _camera_pick_and_place_pick(
+        self,
+        pick_mm: tuple[float, float, float],
+        deposit_mm: tuple[float, float, float],
+        home_cycle: bool = False,
+    ) -> None:
+        speed_percent = self._camera_prepare_sequence()
+        if speed_percent is None:
+            return
+        try:
+            instructions, max_jump = self._camera_pick_and_place_instructions(
+                pick_mm, deposit_mm, speed_percent, home_cycle=home_cycle
+            )
+        except ValueError as exc:
+            self.camera_action_status_var.set(f"Pick & place route rejected: {exc}")
+            return
+        if not instructions:
+            self.camera_action_status_var.set("Pick & place route contains no movement.")
+            return
+
+        auto = self._camera_auto_detect_enabled()
+        if (
+            not auto
+            and max_jump > IK_PATH_JUMP_WARN_DEG
+            and not messagebox.askokcancel(
+                "Pick & place",
+                f"A pick & place move changes a joint by up to {max_jump:.0f}°. Continue?",
+                parent=self.camera_tab,
+            )
+        ):
+            self.camera_action_status_var.set("Pick & place route cancelled.")
+            return
+
+        home_note = " (home → pick & place → home)" if home_cycle else ""
+        self.camera_action_status_var.set(
+            f"Pick & place at {speed_percent}% speed: pick "
+            f"({pick_mm[0]:.1f}, {pick_mm[1]:.1f}) → deposit "
+            f"({deposit_mm[0]:.1f}, {deposit_mm[1]:.1f}) mm{home_note}."
+        )
+        self._camera_pick_place_active = True
+        self.start_cycle(instructions, repeat=False)
 
     def _camera_tab_enter(self) -> None:
         plane_z_mm = self._ik_2d_height_mm()
@@ -2406,7 +2932,8 @@ class RobotDashboard:
         return instructions
 
     def start_cycle(self, instructions: Optional[list[Instruction]] = None,
-                    initial_instructions: Optional[list[Instruction]] = None) -> None:
+                    initial_instructions: Optional[list[Instruction]] = None,
+                    repeat: Optional[bool] = None) -> None:
         if self._camera_calibrating_tcp:
             self._log("Complete or cancel TCP calibration before starting a program cycle.")
             return
@@ -2433,7 +2960,8 @@ class RobotDashboard:
                 return
         self.stop_event.clear()
         self.start_btn.configure(state="disabled")
-        repeat = self.repeat_var.get()
+        if repeat is None:
+            repeat = self.repeat_var.get()
         self.cycle_thread = threading.Thread(
             target=self._cycle_worker,
             args=(instructions, dry, repeat, initial_instructions or []),
@@ -3598,16 +4126,36 @@ class RobotDashboard:
                 elif kind == "cycle_done":
                     self._log(payload)
                     self.start_btn.configure(state="normal")
+                    if self._camera_home_sequence_active:
+                        self._camera_home_sequence_active = False
+                        self.camera_action_status_var.set(
+                            "Robot at home position (J1=0, J2=-90, J3=90, J4=-80)."
+                        )
                     if self._camera_grip_sequence_active:
                         self._camera_grip_sequence_active = False
                         self.camera_action_status_var.set("Grip mode sequence finished.")
+                    if self._camera_pick_place_active:
+                        self._camera_pick_place_active = False
+                        self.camera_action_status_var.set(
+                            "Pick & place sequence finished."
+                        )
                 elif kind == "cycle_error":
                     self._log(f"LỖI CHU TRÌNH: {payload}")
                     self.start_btn.configure(state="normal")
+                    if self._camera_home_sequence_active:
+                        self._camera_home_sequence_active = False
+                        self.camera_action_status_var.set(
+                            f"Home move failed: {payload}"
+                        )
                     if self._camera_grip_sequence_active:
                         self._camera_grip_sequence_active = False
                         self.camera_action_status_var.set(
                             f"Grip mode sequence failed: {payload}"
+                        )
+                    if self._camera_pick_place_active:
+                        self._camera_pick_place_active = False
+                        self.camera_action_status_var.set(
+                            f"Pick & place sequence failed: {payload}"
                         )
                     if self.serial_link.connected:
                         try:

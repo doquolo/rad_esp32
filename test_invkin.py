@@ -17,6 +17,7 @@ from camera import (
     RectifiedCameraFeed,
     RobotCameraPicker,
     detect_robot_body_seam_angle,
+    detect_workspace_objects,
     encode_rgb_ppm,
     rectified_pixel_to_robot_mm,
     robot_mm_to_rectified_pixel,
@@ -212,6 +213,109 @@ class CameraGripperControlTests(unittest.TestCase):
         self.assertEqual(dashboard.grip_clearance_mm, 25.0)
         dashboard.grip_clearance_var.set.assert_called_with("25")
         dashboard._save_config.assert_called_once_with()
+
+
+class WorkspaceObjectDetectionTests(unittest.TestCase):
+    def test_non_white_regions_are_detected_as_objects(self):
+        frame = np.full((200, 300, 3), 255, dtype=np.uint8)
+        cv.rectangle(frame, (60, 70), (110, 120), (20, 20, 200), -1)
+
+        objects = detect_workspace_objects(frame)
+
+        self.assertEqual(len(objects), 1)
+        obj = objects[0]
+        self.assertAlmostEqual(obj.center_x, 85.0, delta=3)
+        self.assertAlmostEqual(obj.center_y, 95.0, delta=3)
+        self.assertLessEqual(obj.x, 60)
+        self.assertGreaterEqual(obj.x + obj.width, 111)
+
+    def test_blank_white_board_has_no_objects(self):
+        frame = np.full((120, 160, 3), 255, dtype=np.uint8)
+        self.assertEqual(detect_workspace_objects(frame), [])
+
+    def test_invalid_frame_returns_empty_list(self):
+        self.assertEqual(detect_workspace_objects(np.zeros((10, 10), dtype=np.uint8)), [])
+
+    def test_exclude_mask_removes_robot_region(self):
+        frame = np.full((200, 300, 3), 255, dtype=np.uint8)
+        cv.rectangle(frame, (60, 70), (110, 120), (20, 20, 200), -1)
+        exclude = np.zeros((200, 300), dtype=np.uint8)
+        exclude[60:130, 50:120] = 255
+
+        self.assertEqual(detect_workspace_objects(frame, exclude_mask=exclude), [])
+
+
+class CameraPickAndPlaceRouteTests(unittest.TestCase):
+    @staticmethod
+    def make_dashboard():
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard.ik_geom = default_geometry()
+        dashboard.ik = ArmIK(dashboard.ik_geom)
+        dashboard.ik_signs = [1.0] * 4
+        dashboard.ik_offs = [0.0] * 4
+        dashboard.min_deg = -90.0
+        dashboard.max_deg = 90.0
+        dashboard.j1_calibration = None
+        dashboard.grip_clearance_mm = 10.0
+        dashboard.gripper_open_deg = 180.0
+        dashboard.gripper_close_deg = 17.0
+        q0, _message = dashboard.ik.solve((0.12, 0.0, 0.10), [0.0] * 4)
+        servo0 = dashboard._ik_q_to_servo(q0)
+        dashboard.joint_values = {i + 1: v for i, v in enumerate(servo0)}
+        dashboard.joint_values[5] = 180.0
+        return dashboard
+
+    def test_pick_and_place_route_closes_then_opens_gripper(self):
+        dashboard = self.make_dashboard()
+
+        instructions, _max_jump = dashboard._camera_pick_and_place_instructions(
+            (120.0, 40.0, 0.0), (120.0, -40.0, 0.0), 40
+        )
+
+        raws = [ins.raw for ins in instructions]
+        close_index = next(i for i, r in enumerate(raws) if r.startswith("J5 17"))
+        open_index = next(i for i, r in enumerate(raws) if r.startswith("J5 180"))
+        self.assertLess(close_index, open_index)
+        self.assertTrue(any(ins.kind == "wait" for ins in instructions))
+        self.assertTrue(any(r.startswith("MOVE ") for r in raws))
+
+    def test_deposit_center_includes_plane_z(self):
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard._deposit_box_px = (450, 240, 550, 280)
+        dashboard.camera_picker = SimpleNamespace(
+            origin=(500.0, 260.0), frame_angle_rad=0.0
+        )
+
+        deposit = dashboard._camera_deposit_center_mm(100.0)
+
+        self.assertEqual(len(deposit), 3)
+        self.assertEqual(deposit[2], 100.0)
+
+    def test_pick_and_place_home_cycle_starts_and_ends_at_home(self):
+        dashboard = self.make_dashboard()
+
+        instructions, _max_jump = dashboard._camera_pick_and_place_instructions(
+            (120.0, 40.0, 0.0), (120.0, -40.0, 0.0), 40, home_cycle=True
+        )
+
+        home = dashboard._camera_home_instruction(40).raw
+        self.assertEqual(instructions[0].raw, home)
+        self.assertEqual(instructions[-1].raw, home)
+        self.assertIn("J1=0.0", home)
+        self.assertIn("J2=-90.0", home)
+        self.assertIn("J3=90.0", home)
+        self.assertIn("J4=-80.0", home)
+
+    def test_grip_home_cycle_starts_and_ends_at_home(self):
+        dashboard = self.make_dashboard()
+
+        instructions, _max_jump = dashboard._camera_grip_instructions(
+            (120.0, 40.0, 0.0), 40, home_cycle=True
+        )
+
+        home = dashboard._camera_home_instruction(40).raw
+        self.assertEqual(instructions[0].raw, home)
+        self.assertEqual(instructions[-1].raw, home)
 
 
 class CameraOriginPersistenceTests(unittest.TestCase):
