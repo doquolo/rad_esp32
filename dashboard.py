@@ -24,8 +24,6 @@ from camera import (
     detect_workspace_objects,
     draw_object_detections,
     encode_rgb_ppm,
-    rectified_pixel_to_robot_mm,
-    robot_mm_to_rectified_pixel,
     validate_camera_origin_px,
 )
 from comm import SerialLink, list_ports
@@ -58,15 +56,23 @@ from invkin import (
     IK_JOINT_LABELS,
     IK_JUMP_CONFIRM_DEG,
     J1_CALIBRATION_SERVO_ANGLES,
+    TCP_CALIBRATION_SIDE_QUOTA,
+    TCP_SIDE_CENTER,
+    TCP_SIDE_LEFT,
+    TCP_SIDE_RIGHT,
     ArmIK,
     TcpCalibrationSample,
-    average_tcp_calibration_corrections,
+    fit_tcp_calibration,
     j1_ik_to_servo_degrees,
     j1_servo_to_ik_degrees,
     parse_urdf_geometry,
     sample_path,
     solve_adaptive_path,
     sine_wave_instructions,
+    tcp_calibration_missing_sides,
+    tcp_calibration_quota_complete,
+    tcp_calibration_side_counts,
+    tcp_side_from_xy,
     tool_xy_offset_correction,
     default_geometry,
     validate_tcp_calibration_samples,
@@ -84,8 +90,8 @@ J1_CALIBRATION_SAMPLE_INTERVAL_S = 0.15
 J1_CALIBRATION_SAMPLE_TIMEOUT_S = 15.0
 J1_CALIBRATION_STABILITY_DEG = 2.0
 J1_CALIBRATION_REACH_STEP_M = 0.001
-TCP_CALIBRATION_MIN_SAMPLES = 3
-TCP_CALIBRATION_MAX_SAMPLES = 5
+TCP_CALIBRATION_MIN_SAMPLES = sum(TCP_CALIBRATION_SIDE_QUOTA.values())
+TCP_CALIBRATION_MAX_SAMPLES = TCP_CALIBRATION_MIN_SAMPLES
 TCP_CALIBRATION_MIN_POSE_CHANGE_DEG = 8.0
 ROBOT_EXCLUSION_ARM_RADIUS_MM = 60.0
 ROBOT_EXCLUSION_BASE_RADIUS_MM = 75.0
@@ -202,6 +208,17 @@ class RobotDashboard:
                 self.camera_picker.frame_angle_rad = math.radians(
                     angle_deg if math.isfinite(angle_deg) else 0.0
                 )
+                try:
+                    offset_mm = tuple(
+                        float(value) for value in camera_cfg.get("xy_offset_mm", (0.0, 0.0))
+                    )
+                except (TypeError, ValueError):
+                    offset_mm = ()
+                if len(offset_mm) == 2 and all(math.isfinite(value) for value in offset_mm):
+                    self.camera_picker.xy_offset_mm = (offset_mm[0], offset_mm[1])
+                else:
+                    self._camera_origin_load_error = "Saved camera XY offset is invalid; using 0, 0."
+                    self.camera_picker.xy_offset_mm = (0.0, 0.0)
                 saved_origin = camera_cfg.get("origin_px")
                 if saved_origin is not None:
                     try:
@@ -275,6 +292,7 @@ class RobotDashboard:
             "camera": {
                 "frame_angle_deg": math.degrees(self.camera_picker.frame_angle_rad),
                 "origin_px": self.camera_picker.origin,
+                "xy_offset_mm": list(self.camera_picker.xy_offset_mm),
                 "grip_clearance_mm": self.grip_clearance_mm,
             },
         }
@@ -883,8 +901,7 @@ class RobotDashboard:
             text=f"Finish TCP ({sample_count}/{TCP_CALIBRATION_MAX_SAMPLES})",
             state=(
                 "normal"
-                if self._camera_calibrating_tcp
-                and sample_count >= TCP_CALIBRATION_MIN_SAMPLES
+                if self._camera_calibrating_tcp and self._tcp_calibration_quota_complete()
                 else "disabled"
             ),
         )
@@ -1013,7 +1030,8 @@ class RobotDashboard:
         self._camera_tcp_calibration_samples.clear()
         self._camera_calibrating_tcp = True
         self.camera_action_status_var.set(
-            "Capture 3–5 samples: move to a different safe pose, let the robot stop, then click the physical TCP."
+            "Capture 5 samples: 2 with the arm pointing left, 2 pointing right and 1 centred. "
+            "Move to a different safe pose, let the robot stop, then click the physical TCP."
         )
         self.camera_canvas.focus_set()
         self._render_camera_frame()
@@ -1023,6 +1041,22 @@ class RobotDashboard:
         self._camera_tcp_calibration_samples.clear()
         self.camera_action_status_var.set(status)
         self._render_camera_frame()
+
+    def _tcp_calibration_missing_sides(self) -> dict[str, int]:
+        return tcp_calibration_missing_sides(self._camera_tcp_calibration_samples)
+
+    def _tcp_calibration_quota_complete(self) -> bool:
+        return tcp_calibration_quota_complete(self._camera_tcp_calibration_samples)
+
+    def _tcp_side_hint(self) -> str:
+        """Describe the sample slots that are still empty."""
+        missing = self._tcp_calibration_missing_sides()
+        parts = [
+            f"{missing[side]} {side}"
+            for side in (TCP_SIDE_LEFT, TCP_SIDE_RIGHT, TCP_SIDE_CENTER)
+            if missing[side]
+        ]
+        return ", ".join(parts)
 
     def _camera_capture_tcp_point(self, x: int, y: int) -> None:
         if (
@@ -1042,7 +1076,7 @@ class RobotDashboard:
             return
         if len(self._camera_tcp_calibration_samples) >= TCP_CALIBRATION_MAX_SAMPLES:
             self.camera_action_status_var.set(
-                "Five samples captured. Finish TCP calibration or cancel it."
+                "All samples captured. Finish TCP calibration or cancel it."
             )
             return
         origin = self.camera_picker.origin
@@ -1064,9 +1098,15 @@ class RobotDashboard:
                 return
 
         predicted = self.ik.tool_point(q)
-        measured_xy_mm = rectified_pixel_to_robot_mm(
-            x, y, origin, self.camera_picker.frame_angle_rad
-        )
+        side = tcp_side_from_xy(predicted[0] * 1000, predicted[1] * 1000)
+        counts = tcp_calibration_side_counts(self._camera_tcp_calibration_samples)
+        if counts[side] >= TCP_CALIBRATION_SIDE_QUOTA[side]:
+            self.camera_action_status_var.set(
+                f"Already have {TCP_CALIBRATION_SIDE_QUOTA[side]} {side} sample(s). "
+                f"Still needed: {self._tcp_side_hint()}."
+            )
+            return
+        measured_xy_mm = self.camera_picker.pixel_to_robot_mm(x, y)
         try:
             forward_delta, left_delta = tool_xy_offset_correction(
                 q[0],
@@ -1095,20 +1135,27 @@ class RobotDashboard:
             "measured_y_mm": measured_xy_mm[1],
             "correction_forward_mm": forward_delta * 1000,
             "correction_left_mm": left_delta * 1000,
+            "side": side,
         })
         sample_count = len(self._camera_tcp_calibration_samples)
+        remaining = self._tcp_side_hint()
         self.camera_action_status_var.set(
-            f"Captured TCP sample {sample_count}/{TCP_CALIBRATION_MAX_SAMPLES}. "
-            "Move to another distinct safe pose and click the TCP again; finish after at least three."
+            f"Captured TCP sample {sample_count}/{TCP_CALIBRATION_MAX_SAMPLES} ({side}). "
+            + (
+                f"Still needed: {remaining}."
+                if remaining
+                else "All sides captured; finish TCP calibration."
+            )
         )
         self._render_camera_frame()
 
     def _camera_finish_tcp_calibration(self) -> None:
         if not self._camera_calibrating_tcp:
             return
-        if len(self._camera_tcp_calibration_samples) < TCP_CALIBRATION_MIN_SAMPLES:
+        missing = self._tcp_calibration_missing_sides()
+        if any(missing.values()):
             self.camera_action_status_var.set(
-                f"Capture at least {TCP_CALIBRATION_MIN_SAMPLES} distinct poses before finishing."
+                f"Capture the remaining samples before finishing: {self._tcp_side_hint()}."
             )
             return
         try:
@@ -1123,25 +1170,40 @@ class RobotDashboard:
         except ValueError:
             self.camera_action_status_var.set("IK tool offsets must be valid numbers.")
             return
+        try:
+            fit = fit_tcp_calibration(samples, self.ik_geom.s1)
+        except ValueError as exc:
+            self.camera_action_status_var.set(f"TCP calibration rejected: {exc}")
+            return
 
-        forward_mean, left_mean, rms_spread = average_tcp_calibration_corrections(samples)
         new_tool_values = [
-            tool_values[0] + forward_mean,
+            tool_values[0] + fit.tool_forward_mm,
             tool_values[1],
-            tool_values[2] + left_mean,
+            tool_values[2] + fit.tool_left_mm,
         ]
+        old_offset = self.camera_picker.xy_offset_mm
+        new_offset = (
+            old_offset[0] + fit.world_x_mm,
+            old_offset[1] + fit.world_y_mm,
+        )
         if any(not -300 <= value <= 300 for value in new_tool_values):
             self.camera_action_status_var.set(
-                "Averaged TCP offset exceeds the IK tool limits; capture fresh samples."
+                "Fitted TCP tool offset exceeds the IK tool limits; capture fresh samples."
+            )
+            return
+        if any(not -120 <= value <= 120 for value in new_offset):
+            self.camera_action_status_var.set(
+                "Fitted workspace offset is implausibly large; verify the J1 origin and clicked points."
             )
             return
         if not messagebox.askyesno(
             "Apply TCP calibration",
-            f"Average {len(samples)} TCP samples and apply correction: "
-            f"forward {forward_mean:+.1f} mm, left {left_mean:+.1f} mm "
-            f"(sample RMS spread {rms_spread:.1f} mm)? This updates the TCP marker and IK movement model. "
-            "The camera XY mapping is calibrated to the workspace plane and does not compensate "
-            "for height-dependent perspective.",
+            f"Fit {len(samples)} TCP samples (2 left, 2 right, 1 centre) and apply:\n"
+            f"  tool offset: {fit.tool_forward_mm:+.1f} mm forward, {fit.tool_left_mm:+.1f} mm left\n"
+            f"  workspace offset: {fit.world_x_mm:+.1f} mm X, {fit.world_y_mm:+.1f} mm Y\n"
+            f"  residual RMS {fit.rms_spread_mm:.1f} mm\n"
+            "The workspace offset corrects the left/right difference in the camera XY "
+            "mapping; the tool offset updates the TCP marker and IK movement model.",
             parent=self.camera_tab,
         ):
             return
@@ -1151,8 +1213,10 @@ class RobotDashboard:
         self.tcp_calibration_samples = samples
         for var, value in zip(self.ik_tool_vars, new_tool_values):
             var.set(f"{value:g}")
+        self.camera_picker.xy_offset_mm = new_offset
         if not self._ik_apply_settings(save=False, quiet=True):
             self.tcp_calibration_samples = old_samples
+            self.camera_picker.xy_offset_mm = old_offset
             for var, value in zip(self.ik_tool_vars, old_values):
                 var.set(value)
             self._ik_apply_settings(save=False, quiet=True)
@@ -1162,6 +1226,7 @@ class RobotDashboard:
             self._save_config()
         except OSError as exc:
             self.tcp_calibration_samples = old_samples
+            self.camera_picker.xy_offset_mm = old_offset
             for var, value in zip(self.ik_tool_vars, old_values):
                 var.set(value)
             self._ik_apply_settings(save=False, quiet=True)
@@ -1170,9 +1235,9 @@ class RobotDashboard:
         self._camera_calibrating_tcp = False
         self._camera_tcp_calibration_samples.clear()
         self.camera_action_status_var.set(
-            f"TCP aligned from {len(samples)} samples. Average tool offset: "
-            f"{forward_mean:+.1f} mm forward, {left_mean:+.1f} mm left "
-            f"(RMS spread {rms_spread:.1f} mm); saved."
+            f"TCP aligned from {len(samples)} samples: tool {fit.tool_forward_mm:+.1f} mm forward, "
+            f"{fit.tool_left_mm:+.1f} mm left; workspace {fit.world_x_mm:+.1f} mm X, "
+            f"{fit.world_y_mm:+.1f} mm Y (RMS {fit.rms_spread_mm:.1f} mm); saved."
         )
         self._render_camera_frame()
 
@@ -1449,6 +1514,8 @@ class RobotDashboard:
         previous_frame_angle = self._camera_j1_original_frame_angle
         self.j1_calibration = calibration
         self.camera_picker.calibrate_frame_heading(zero_heading)
+        # A new frame heading invalidates any workspace XY offset fitted earlier.
+        self.camera_picker.xy_offset_mm = (0.0, 0.0)
         if not self._ik_apply_settings(save=False, quiet=True):
             self.j1_calibration = previous_calibration
             self.camera_picker.frame_angle_rad = previous_frame_angle
@@ -1645,9 +1712,7 @@ class RobotDashboard:
         mask = np.zeros(frame_shape[:2], dtype=np.uint8)
         pixels: list[tuple[int, int]] = []
         for x_m, y_m, _z_m in points:
-            px, py = robot_mm_to_rectified_pixel(
-                x_m * 1000.0, y_m * 1000.0, origin, self.camera_picker.frame_angle_rad
-            )
+            px, py = self.camera_picker.robot_mm_to_pixel(x_m * 1000.0, y_m * 1000.0)
             pixels.append((int(round(px)), int(round(py))))
         px_per_mm = (RECTIFIED_WIDTH - 1) / ROBOT_VIEWPORT_WIDTH_MM
         arm_px = max(2, int(round(ROBOT_EXCLUSION_ARM_RADIUS_MM * px_per_mm)))
@@ -1753,11 +1818,8 @@ class RobotDashboard:
         if plane_z_mm is None:
             self.camera_action_status_var.set("Z plane must be a finite value in millimetres.")
             return
-        target_x, target_y = rectified_pixel_to_robot_mm(
-            chosen.center_x,
-            chosen.center_y,
-            self.camera_picker.origin,
-            self.camera_picker.frame_angle_rad,
+        target_x, target_y = self.camera_picker.pixel_to_robot_mm(
+            chosen.center_x, chosen.center_y
         )
         self._picked_object = chosen
         self.camera_picker.selected = (
@@ -1827,9 +1889,7 @@ class RobotDashboard:
             return None
         center_x = (box[0] + box[2]) / 2.0
         center_y = (box[1] + box[3]) / 2.0
-        deposit_x, deposit_y = rectified_pixel_to_robot_mm(
-            center_x, center_y, origin, self.camera_picker.frame_angle_rad
-        )
+        deposit_x, deposit_y = self.camera_picker.pixel_to_robot_mm(center_x, center_y)
         return deposit_x, deposit_y, plane_z_mm
 
     def _camera_ik_route(

@@ -51,11 +51,11 @@
     "j1_calibration": [
       [
         -90.0,
-        -82.11517516696377
+        -81.13266801559253
       ],
       [
         -45.0,
-        -44.42490068253455
+        -42.791322738510274
       ],
       [
         0.0,
@@ -63,67 +63,104 @@
       ],
       [
         45.0,
-        47.78413289762769
+        46.74208379108095
       ],
       [
         90.0,
-        90.47741229892608
+        88.83913566944845
       ]
     ],
     "tcp_calibration_samples": [
       {
         "servo_angles_deg": [
-          -60.8,
-          39.1,
-          47.5,
-          -72.3
+          -82.2,
+          53.5,
+          21.4,
+          -60.0
         ],
-        "q1_deg": -57.65837483484525,
-        "hand_pitch_deg": 14.300000000000013,
-        "predicted_x_mm": 113.58067610169687,
-        "predicted_y_mm": 163.80623577266954,
-        "measured_x_mm": 107.47123569325092,
-        "measured_y_mm": 140.15212999011655,
-        "correction_forward_mm": -23.996586229659638,
-        "correction_left_mm": -7.49244544006855
+        "q1_deg": -74.4868348342316,
+        "hand_pitch_deg": 14.900000000000002,
+        "predicted_x_mm": 48.08061303876595,
+        "predicted_y_mm": 195.7518088670565,
+        "measured_x_mm": 51.31171962760279,
+        "measured_y_mm": 196.26511359284856,
+        "correction_forward_mm": 1.4060733128665897,
+        "correction_left_mm": -2.9761058458521212,
+        "side": "left"
       },
       {
         "servo_angles_deg": [
-          33.4,
-          43.4,
-          37.4,
-          -66.5
+          -44.3,
+          46.3,
+          38.5,
+          -69.9
         ],
-        "q1_deg": 35.46644530623922,
-        "hand_pitch_deg": 14.3,
-        "predicted_x_mm": 167.9596996737742,
-        "predicted_y_mm": -129.8845406983997,
-        "measured_x_mm": 146.61365159122235,
-        "measured_y_mm": -123.19162105041589,
-        "correction_forward_mm": -21.948882014037647,
-        "correction_left_mm": -6.9344487910275445
+        "q1_deg": -42.12567994035567,
+        "hand_pitch_deg": 14.89999999999999,
+        "predicted_x_mm": 130.37182197778188,
+        "predicted_y_mm": 126.03197425352977,
+        "measured_x_mm": 130.20030223564382,
+        "measured_y_mm": 124.93234002936353,
+        "correction_forward_mm": -0.8948913775709921,
+        "correction_left_mm": -0.7005230941459928,
+        "side": "left"
       },
       {
         "servo_angles_deg": [
-          -22.5,
-          38.1,
-          49.7,
-          -73.6
+          83.7,
+          50.8,
+          27.6,
+          -63.5
         ],
-        "q1_deg": -22.212450341267274,
-        "hand_pitch_deg": 14.200000000000008,
-        "predicted_x_mm": 184.8642502682311,
-        "predicted_y_mm": 66.49026961066957,
-        "measured_x_mm": 156.39729309762055,
-        "measured_y_mm": 38.00715737575166,
-        "correction_forward_mm": -38.29219690562786,
-        "correction_left_mm": -15.60763202314964
+        "q1_deg": 82.945548406477,
+        "hand_pitch_deg": 14.89999999999999,
+        "predicted_x_mm": 29.863617544449525,
+        "predicted_y_mm": -192.25161165259337,
+        "measured_x_mm": 23.466555851419876,
+        "measured_y_mm": -210.54888712766513,
+        "correction_forward_mm": 17.977600848838623,
+        "correction_left_mm": -8.595770507224561,
+        "side": "right"
+      },
+      {
+        "servo_angles_deg": [
+          61.7,
+          48.0,
+          34.3,
+          -67.4
+        ],
+        "q1_deg": 62.364767488164006,
+        "hand_pitch_deg": 14.89999999999999,
+        "predicted_x_mm": 91.82603305605207,
+        "predicted_y_mm": -162.39136401442326,
+        "measured_x_mm": 64.76371724616192,
+        "measured_y_mm": -190.17420685156767,
+        "correction_forward_mm": 12.480365036687093,
+        "correction_left_mm": -36.86182545464481,
+        "side": "right"
+      },
+      {
+        "servo_angles_deg": [
+          3.6,
+          50.0,
+          29.4,
+          -64.6
+        ],
+        "q1_deg": 3.7393667032864766,
+        "hand_pitch_deg": 14.800000000000008,
+        "predicted_x_mm": 192.38301741227752,
+        "predicted_y_mm": -6.534075393846018,
+        "measured_x_mm": 177.0685952109963,
+        "measured_y_mm": -38.82333127809381,
+        "correction_forward_mm": -13.628114390655913,
+        "correction_left_mm": -33.21928853735719,
+        "side": "center"
       }
     ],
     "tool_mm": [
-      74.9518,
+      83.7057,
       0.0,
-      -18.922
+      -5.16251
     ],
     "level_deg": 0.0,
     "jog_step_mm": 10.0,
@@ -133,13 +170,17 @@
     "closed": true,
     "urdf": "/home/nocnoc/Documents/rad_esp32/urdf_radv1/rad_v1/urdf/rad_v1.urdf",
     "pick_z_mm": 30.0,
-    "hand_trim_deg": 14.275862068965523
+    "hand_trim_deg": 14.896551724137936
   },
   "camera": {
-    "frame_angle_deg": -3.7101431222786134,
+    "frame_angle_deg": -3.2586939685067837,
     "origin_px": [
-      487.0,
+      492.0,
       347.0
+    ],
+    "xy_offset_mm": [
+      -13.563775653798103,
+      -9.682472457487659
     ],
     "grip_clearance_mm": 60.0
   }

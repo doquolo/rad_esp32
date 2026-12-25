@@ -27,13 +27,19 @@ from dashboard import IK_2D_BOUNDARY_REFINE_M, RobotDashboard
 from invkin import (
     IK_PATH_MAX_JOINT_STEP_DEG,
     ArmIK,
+    TCP_CALIBRATION_SIDE_QUOTA,
     average_tcp_calibration_corrections,
     default_geometry,
+    fit_tcp_calibration,
     j1_ik_to_servo_degrees,
     j1_servo_to_ik_degrees,
     parse_urdf_geometry,
     sample_path,
     solve_adaptive_path,
+    tcp_calibration_missing_sides,
+    tcp_calibration_quota_complete,
+    tcp_calibration_side_counts,
+    tcp_side_from_xy,
     tool_xy_offset_correction,
     validate_tcp_calibration_samples,
     validate_j1_calibration,
@@ -282,9 +288,10 @@ class CameraPickAndPlaceRouteTests(unittest.TestCase):
     def test_deposit_center_includes_plane_z(self):
         dashboard = RobotDashboard.__new__(RobotDashboard)
         dashboard._deposit_box_px = (450, 240, 550, 280)
-        dashboard.camera_picker = SimpleNamespace(
-            origin=(500.0, 260.0), frame_angle_rad=0.0
-        )
+        picker = RobotCameraPicker()
+        picker.origin = (500.0, 260.0)
+        picker.frame_angle_rad = 0.0
+        dashboard.camera_picker = picker
 
         deposit = dashboard._camera_deposit_center_mm(100.0)
 
@@ -393,6 +400,92 @@ class IKReachabilityBoundaryTests(unittest.TestCase):
             tool_xy_offset_correction(
                 0.0, math.pi / 2, 1.0, (0.0, 0.0), (0.01, 0.0)
             )
+
+    def test_tcp_side_classification_and_sample_quota(self):
+        self.assertEqual(tcp_side_from_xy(50.0, 150.0), "left")
+        self.assertEqual(tcp_side_from_xy(50.0, -150.0), "right")
+        self.assertEqual(tcp_side_from_xy(200.0, 10.0), "center")
+
+        samples = [
+            {"predicted_x_mm": 50.0, "predicted_y_mm": 150.0, "side": "left"},
+            {"predicted_x_mm": 80.0, "predicted_y_mm": 120.0, "side": "left"},
+            {"predicted_x_mm": 50.0, "predicted_y_mm": -150.0, "side": "right"},
+            {"predicted_x_mm": 200.0, "predicted_y_mm": 5.0, "side": "center"},
+        ]
+        self.assertEqual(
+            tcp_calibration_side_counts(samples),
+            {"left": 2, "right": 1, "center": 1},
+        )
+        self.assertEqual(
+            tcp_calibration_missing_sides(samples),
+            {"left": 0, "right": 1, "center": 0},
+        )
+        self.assertFalse(tcp_calibration_quota_complete(samples))
+        self.assertEqual(TCP_CALIBRATION_SIDE_QUOTA, {"left": 2, "right": 2, "center": 1})
+
+    def test_tcp_fit_recovers_tool_and_workspace_offsets(self):
+        ik = ArmIK(default_geometry())
+        ik.set_tool(0.0, 0.0, 0.0)
+        tool_forward, tool_left = 0.006, -0.004
+        world = (-0.020, 0.015)
+        targets = (
+            (0.057, 0.082, 0.10),
+            (0.034, 0.094, 0.14),
+            (0.057, -0.082, 0.10),
+            (0.034, -0.094, 0.14),
+            (0.100, 0.0, 0.10),
+        )
+        samples = []
+        for index, target in enumerate(targets):
+            q, message = ik.solve(target, [0.0] * 4)
+            self.assertEqual(message, "ok")
+            predicted = ik.tool_point(q)
+            pitch = ik.hand_pitch(q)
+            yaw = -ik.geom.s1 * q[0]
+            cosine, sine = math.cos(yaw), math.sin(yaw)
+            hand_forward = tool_forward * math.cos(pitch)
+            error_x = world[0] + cosine * hand_forward + sine * tool_left
+            error_y = world[1] - sine * hand_forward + cosine * tool_left
+            measured = (predicted[0] + error_x, predicted[1] + error_y)
+            forward, left = tool_xy_offset_correction(
+                q[0], pitch, ik.geom.s1,
+                (predicted[0], predicted[1]), measured,
+            )
+            samples.append({
+                "servo_angles_deg": [0.0, 0.0, 0.0, 0.0],
+                "q1_deg": math.degrees(q[0]),
+                "hand_pitch_deg": math.degrees(pitch),
+                "predicted_x_mm": predicted[0] * 1000,
+                "predicted_y_mm": predicted[1] * 1000,
+                "measured_x_mm": measured[0] * 1000,
+                "measured_y_mm": measured[1] * 1000,
+                "correction_forward_mm": forward * 1000,
+                "correction_left_mm": left * 1000,
+                "side": tcp_side_from_xy(predicted[0] * 1000, predicted[1] * 1000),
+            })
+
+        self.assertTrue(tcp_calibration_quota_complete(samples))
+        fit = fit_tcp_calibration(samples, ik.geom.s1)
+        self.assertAlmostEqual(fit.tool_forward_mm, tool_forward * 1000, places=1)
+        self.assertAlmostEqual(fit.tool_left_mm, tool_left * 1000, places=1)
+        self.assertAlmostEqual(fit.world_x_mm, world[0] * 1000, places=1)
+        self.assertAlmostEqual(fit.world_y_mm, world[1] * 1000, places=1)
+        self.assertLess(fit.rms_spread_mm, 0.5)
+
+    def test_picker_mapping_round_trips_with_workspace_offset(self):
+        picker = RobotCameraPicker()
+        picker.origin = (500.0, 300.0)
+        picker.frame_angle_rad = math.radians(4.0)
+        picker.xy_offset_mm = (-18.0, 12.0)
+
+        robot_x, robot_y = picker.pixel_to_robot_mm(430, 250)
+        pixel_x, pixel_y = picker.robot_mm_to_pixel(robot_x, robot_y)
+
+        self.assertAlmostEqual(pixel_x, 430.0, places=3)
+        self.assertAlmostEqual(pixel_y, 250.0, places=3)
+        shifted_x, shifted_y = picker.pixel_to_robot_mm(500, 300)
+        self.assertAlmostEqual(shifted_x, 18.0, places=3)
+        self.assertAlmostEqual(shifted_y, -12.0, places=3)
 
     def test_camera_grip_route_lifts_travels_and_finishes_at_target_pitch(self):
         dashboard = self.make_dashboard()

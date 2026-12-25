@@ -45,14 +45,25 @@ class CornerCandidate:
 
 
 def rectified_pixel_to_robot_mm(
-    x: float, y: float, origin: tuple[float, float], frame_angle_rad: float = 0.0
+    x: float,
+    y: float,
+    origin: tuple[float, float],
+    frame_angle_rad: float = 0.0,
+    xy_offset_mm: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[float, float]:
-    """Map a rectified pixel to robot XY using a calibrated J1-zero frame."""
+    """Map a rectified pixel to robot XY using a calibrated J1-zero frame.
+
+    ``xy_offset_mm`` is the world-frame bias measured by TCP calibration: the
+    camera-derived coordinate is shifted by it so it matches the robot.
+    """
     origin_x, origin_y = origin
     axis_x = (origin_y - y) * ROBOT_VIEWPORT_HEIGHT_MM / (RECTIFIED_HEIGHT - 1)
     axis_y = (origin_x - x) * ROBOT_VIEWPORT_WIDTH_MM / (RECTIFIED_WIDTH - 1)
     cosine, sine = math.cos(frame_angle_rad), math.sin(frame_angle_rad)
-    return axis_x * cosine - axis_y * sine, axis_x * sine + axis_y * cosine
+    return (
+        axis_x * cosine - axis_y * sine - xy_offset_mm[0],
+        axis_x * sine + axis_y * cosine - xy_offset_mm[1],
+    )
 
 
 def validate_camera_origin_px(origin: object) -> tuple[float, float]:
@@ -73,9 +84,15 @@ def validate_camera_origin_px(origin: object) -> tuple[float, float]:
 
 
 def robot_mm_to_rectified_pixel(
-    x_mm: float, y_mm: float, origin: tuple[float, float], frame_angle_rad: float = 0.0
+    x_mm: float,
+    y_mm: float,
+    origin: tuple[float, float],
+    frame_angle_rad: float = 0.0,
+    xy_offset_mm: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[float, float]:
     """Map robot XY to a rectified pixel using the calibrated J1-zero frame."""
+    x_mm = x_mm + xy_offset_mm[0]
+    y_mm = y_mm + xy_offset_mm[1]
     origin_x, origin_y = origin
     cosine, sine = math.cos(frame_angle_rad), math.sin(frame_angle_rad)
     axis_x = x_mm * cosine + y_mm * sine
@@ -631,20 +648,49 @@ class CoordinatePicker:
             if distance is not None
             else "Right-click A, left-click B | C clears points"
         )
-        cv.rectangle(display, (0, 0), (display.shape[1], 38), (0, 0, 0), -1)
+        cv.rectangle(display, (0, 0), (display.shape[1], 38), (0, 0, 0), 0)
         cv.putText(display, status, (10, 27), cv.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
         return display
+
+
+def _draw_translucent_band(
+    display: np.ndarray, y_start: int, y_end: int, alpha: float = 0.0
+) -> None:
+    """Darken a horizontal band so text stays readable without hiding the frame."""
+    height = display.shape[0]
+    y_start = max(0, min(height, y_start))
+    y_end = max(y_start, min(height, y_end))
+    if y_end <= y_start:
+        return
+    display[y_start:y_end] = cv.convertScaleAbs(display[y_start:y_end], alpha=1.0 - alpha)
 
 
 class RobotCameraPicker:
     def __init__(self) -> None:
         self.origin: tuple[float, float] | None = None
         self.frame_angle_rad = 0.0
+        self.xy_offset_mm: tuple[float, float] = (0.0, 0.0)
         self.selected: tuple[int, int, float, float] | None = None
         self.boundary_segments: BoundarySegments = []
         self.geometric_segments: BoundarySegments = []
         self.plane_z_mm = 0.0
         self.active = False
+
+    def pixel_to_robot_mm(self, x: float, y: float) -> tuple[float, float]:
+        """Convert a rectified pixel using the calibrated origin, angle and bias."""
+        if self.origin is None:
+            raise ValueError("The J1 origin must be calibrated first.")
+        return rectified_pixel_to_robot_mm(
+            x, y, self.origin, self.frame_angle_rad, self.xy_offset_mm
+        )
+
+    def robot_mm_to_pixel(self, x_mm: float, y_mm: float) -> tuple[float, float]:
+        """Convert robot XY back to a rectified pixel (inverse of the above)."""
+        if self.origin is None:
+            raise ValueError("The J1 origin must be calibrated first.")
+        return robot_mm_to_rectified_pixel(
+            x_mm, y_mm, self.origin, self.frame_angle_rad, self.xy_offset_mm
+        )
 
     def update_boundary(
         self,
@@ -676,11 +722,10 @@ class RobotCameraPicker:
             return
         if event == cv.EVENT_RBUTTONDOWN:
             self.origin = (float(x), float(y))
+            self.xy_offset_mm = (0.0, 0.0)
             self.selected = None
         elif event == cv.EVENT_LBUTTONDOWN and self.origin is not None:
-            robot_x, robot_y = rectified_pixel_to_robot_mm(
-                x, y, self.origin, self.frame_angle_rad
-            )
+            robot_x, robot_y = self.pixel_to_robot_mm(x, y)
             self.selected = (x, y, robot_x, robot_y)
 
     def draw(
@@ -689,12 +734,8 @@ class RobotCameraPicker:
         display = frame.copy()
         if self.origin is not None:
             for start, end in self.geometric_segments:
-                start_px = robot_mm_to_rectified_pixel(
-                    start[0] * 1000, start[1] * 1000, self.origin, self.frame_angle_rad
-                )
-                end_px = robot_mm_to_rectified_pixel(
-                    end[0] * 1000, end[1] * 1000, self.origin, self.frame_angle_rad
-                )
+                start_px = self.robot_mm_to_pixel(start[0] * 1000, start[1] * 1000)
+                end_px = self.robot_mm_to_pixel(end[0] * 1000, end[1] * 1000)
                 cv.line(
                     display,
                     tuple(round(value) for value in start_px),
@@ -704,12 +745,8 @@ class RobotCameraPicker:
                     cv.LINE_AA,
                 )
             for start, end in self.boundary_segments:
-                start_px = robot_mm_to_rectified_pixel(
-                    start[0] * 1000, start[1] * 1000, self.origin, self.frame_angle_rad
-                )
-                end_px = robot_mm_to_rectified_pixel(
-                    end[0] * 1000, end[1] * 1000, self.origin, self.frame_angle_rad
-                )
+                start_px = self.robot_mm_to_pixel(start[0] * 1000, start[1] * 1000)
+                end_px = self.robot_mm_to_pixel(end[0] * 1000, end[1] * 1000)
                 cv.line(
                     display,
                     tuple(round(value) for value in start_px),
@@ -724,12 +761,10 @@ class RobotCameraPicker:
                 display, "J1 origin", (min(origin_px[0] + 10, display.shape[1] - 100), max(origin_px[1] - 10, 52)),
                 cv.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2,
             )
-            frame_axis_px = robot_mm_to_rectified_pixel(
-                80, 0, self.origin, self.frame_angle_rad
-            )
+            frame_axis_px = self.robot_mm_to_pixel(80.0, 0.0)
             cv.arrowedLine(
                 display,
-                origin_px,
+                tuple(round(value) for value in self.robot_mm_to_pixel(0.0, 0.0)),
                 tuple(round(value) for value in frame_axis_px),
                 (0, 255, 0),
                 2,
@@ -741,9 +776,7 @@ class RobotCameraPicker:
                 cv.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2,
             )
             if current_position_mm is not None:
-                tcp_px = robot_mm_to_rectified_pixel(
-                    *current_position_mm, self.origin, self.frame_angle_rad
-                )
+                tcp_px = self.robot_mm_to_pixel(*current_position_mm)
                 tcp_px = tuple(round(value) for value in tcp_px)
                 cv.circle(display, tcp_px, 8, (0, 0, 255), -1, cv.LINE_AA)
                 cv.circle(display, tcp_px, 10, (255, 255, 255), 1, cv.LINE_AA)
@@ -759,9 +792,9 @@ class RobotCameraPicker:
                 f"Z={self.plane_z_mm:.1f} mm · left-click target, Enter moves · "
                 "right-click recalibrates origin"
             )
-        cv.rectangle(display, (0, 0), (display.shape[1], 38), (0, 0, 0), -1)
+        _draw_translucent_band(display, 0, 38)
         cv.putText(display, status, (10, 27), cv.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
-        cv.rectangle(display, (0, display.shape[0] - 25), (display.shape[1], display.shape[0]), (0, 0, 0), -1)
+        _draw_translucent_band(display, display.shape[0] - 25, display.shape[0])
         cv.putText(
             display, "Orange: centered IK estimate  |  Cyan: geometric max  |  Red dot: TCP estimate",
             (10, display.shape[0] - 7), cv.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,

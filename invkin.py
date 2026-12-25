@@ -25,6 +25,16 @@ IK_MAX_PATH_SAMPLES = 4000
 J1_CALIBRATION_SERVO_ANGLES = (-90.0, -45.0, 0.0, 45.0, 90.0)
 
 
+TCP_SIDE_LEFT = "left"
+TCP_SIDE_RIGHT = "right"
+TCP_SIDE_CENTER = "center"
+TCP_SIDES = (TCP_SIDE_LEFT, TCP_SIDE_RIGHT, TCP_SIDE_CENTER)
+TCP_SIDE_CENTER_MAX_DEG = 20.0
+# A sweep needs both halves plus the centre so the fit can separate the tool
+# offset (rotates with the hand) from the workspace offset (fixed in the world).
+TCP_CALIBRATION_SIDE_QUOTA = {TCP_SIDE_LEFT: 2, TCP_SIDE_RIGHT: 2, TCP_SIDE_CENTER: 1}
+
+
 class TcpCalibrationSample(TypedDict):
     servo_angles_deg: list[float]
     q1_deg: float
@@ -35,6 +45,55 @@ class TcpCalibrationSample(TypedDict):
     measured_y_mm: float
     correction_forward_mm: float
     correction_left_mm: float
+    side: str
+
+
+@dataclass(frozen=True)
+class TcpCalibrationFit:
+    """Result of fitting the TCP samples."""
+
+    tool_forward_mm: float   # constant offset in the hand frame
+    tool_left_mm: float
+    world_x_mm: float        # constant offset in the robot XY frame
+    world_y_mm: float
+    rms_spread_mm: float
+
+
+def tcp_side_from_xy(x_mm: float, y_mm: float) -> str:
+    """Classify a TCP position into the left, right or centre of the sweep."""
+    if not (math.isfinite(x_mm) and math.isfinite(y_mm)) or math.hypot(x_mm, y_mm) < 1e-6:
+        return TCP_SIDE_CENTER
+    heading_deg = math.degrees(math.atan2(y_mm, x_mm))
+    if heading_deg > TCP_SIDE_CENTER_MAX_DEG:
+        return TCP_SIDE_LEFT
+    if heading_deg < -TCP_SIDE_CENTER_MAX_DEG:
+        return TCP_SIDE_RIGHT
+    return TCP_SIDE_CENTER
+
+
+def tcp_calibration_side_counts(samples) -> dict[str, int]:
+    """Count captured samples per sweep side."""
+    counts = {side: 0 for side in TCP_SIDES}
+    for sample in samples:
+        side = sample.get("side")
+        if side not in counts:
+            side = tcp_side_from_xy(sample["predicted_x_mm"], sample["predicted_y_mm"])
+        counts[side] += 1
+    return counts
+
+
+def tcp_calibration_missing_sides(samples) -> dict[str, int]:
+    """Remaining sample slots that still have to be captured."""
+    counts = tcp_calibration_side_counts(samples)
+    return {
+        side: max(0, TCP_CALIBRATION_SIDE_QUOTA[side] - counts[side])
+        for side in TCP_SIDES
+    }
+
+
+def tcp_calibration_quota_complete(samples) -> bool:
+    """True when every side has its required number of samples."""
+    return all(slots == 0 for slots in tcp_calibration_missing_sides(samples).values())
 
 
 def validate_j1_calibration(points) -> list[tuple[float, float]]:
@@ -90,11 +149,107 @@ def validate_tcp_calibration_samples(samples) -> list[TcpCalibrationSample]:
             raise ValueError(f"TCP calibration sample {index} contains invalid values.") from exc
         if any(not math.isfinite(value) for value in (*angles, *values.values())):
             raise ValueError(f"TCP calibration sample {index} values must be finite.")
+        side = sample.get("side")
+        if side is not None and side not in TCP_SIDES:
+            raise ValueError(
+                f"TCP calibration sample {index} has an unknown side {side!r}."
+            )
         validated.append({
             "servo_angles_deg": angles,
             **values,
+            **(
+                {"side": side}
+                if side is not None
+                else {"side": tcp_side_from_xy(values["predicted_x_mm"], values["predicted_y_mm"])}
+            ),
         })
     return validated
+
+
+def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> list[float]:
+    """Solve a small dense system with Gauss-Jordan elimination and pivoting."""
+    size = len(vector)
+    augmented = [list(row) + [vector[index]] for index, row in enumerate(matrix)]
+    for column in range(size):
+        pivot = max(range(column, size), key=lambda row: abs(augmented[row][column]))
+        if abs(augmented[pivot][column]) < 1e-9:
+            raise ValueError(
+                "TCP calibration samples do not span both sides of the sweep."
+            )
+        augmented[column], augmented[pivot] = augmented[pivot], augmented[column]
+        pivot_value = augmented[column][column]
+        for index in range(column, size + 1):
+            augmented[column][index] /= pivot_value
+        for row in range(size):
+            if row == column:
+                continue
+            factor = augmented[row][column]
+            if factor == 0.0:
+                continue
+            for index in range(column, size + 1):
+                augmented[row][index] -= factor * augmented[column][index]
+    return [augmented[row][size] for row in range(size)]
+
+
+def fit_tcp_calibration(samples, yaw_sense: float) -> TcpCalibrationFit:
+    """Fit a hand-frame tool offset plus a constant world offset.
+
+    A pure tool offset rotates with the hand, so it shows up as the same
+    correction for every pose.  When the left and right halves of the sweep
+    still need different corrections, part of the error is fixed in the world
+    frame.  Model the measured world error as
+
+        error = world + R(-yaw) * tool
+
+    i.e. ``R(yaw) * error = tool + R(yaw) * world``, and solve both terms by
+    least squares over the captured samples.
+    """
+    if not 3 <= len(samples) <= 5:
+        raise ValueError("TCP calibration requires three to five samples.")
+    if not math.isfinite(yaw_sense) or yaw_sense == 0:
+        raise ValueError("TCP calibration requires a non-zero yaw sense.")
+
+    rows: list[list[float]] = []
+    targets: list[float] = []
+    pitch_cosines: list[float] = []
+    for index, sample in enumerate(samples, start=1):
+        pitch_cosine = math.cos(math.radians(sample["hand_pitch_deg"]))
+        if abs(pitch_cosine) < 0.2:
+            raise ValueError("TCP calibration requires the tool to be roughly horizontal.")
+        pitch_cosines.append(pitch_cosine)
+        yaw = -yaw_sense * math.radians(sample["q1_deg"])
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        # Hand-frame error measured by tool_xy_offset_correction, with the
+        # forward part projected back to horizontal metres.
+        hand_forward = sample["correction_forward_mm"] * pitch_cosine
+        hand_left = sample["correction_left_mm"]
+        rows.append([1.0, 0.0, cosine, -sine])
+        targets.append(hand_forward)
+        rows.append([0.0, 1.0, sine, cosine])
+        targets.append(hand_left)
+
+    normal = [[0.0] * 4 for _ in range(4)]
+    right_hand = [0.0] * 4
+    for row, target in zip(rows, targets):
+        for i in range(4):
+            right_hand[i] += row[i] * target
+            for j in range(4):
+                normal[i][j] += row[i] * row[j]
+    solution = _solve_linear_system(normal, right_hand)
+
+    residuals = [
+        sum(coefficient * value for coefficient, value in zip(row, solution)) - target
+        for row, target in zip(rows, targets)
+    ]
+    rms_spread = math.sqrt(sum(residual * residual for residual in residuals) / len(residuals))
+    mean_pitch_cosine = sum(pitch_cosines) / len(pitch_cosines)
+    return TcpCalibrationFit(
+        tool_forward_mm=solution[0] / mean_pitch_cosine,
+        tool_left_mm=solution[1],
+        world_x_mm=solution[2],
+        world_y_mm=solution[3],
+        rms_spread_mm=rms_spread,
+    )
 
 
 def average_tcp_calibration_corrections(
