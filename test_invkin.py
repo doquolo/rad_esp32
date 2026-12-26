@@ -16,6 +16,7 @@ from camera import (
     ROBOT_VIEWPORT_HEIGHT_MM,
     RectifiedCameraFeed,
     RobotCameraPicker,
+    detect_black_gripper_center,
     detect_robot_body_seam_angle,
     detect_workspace_objects,
     encode_rgb_ppm,
@@ -251,6 +252,48 @@ class WorkspaceObjectDetectionTests(unittest.TestCase):
         self.assertEqual(detect_workspace_objects(frame, exclude_mask=exclude), [])
 
 
+class GripperCenterDetectionTests(unittest.TestCase):
+    def test_black_gripper_centroid_is_found(self):
+        frame = np.full((200, 300, 3), 255, dtype=np.uint8)
+        cv.rectangle(frame, (110, 80), (150, 120), (10, 10, 10), -1)
+
+        center = detect_black_gripper_center(frame, (130, 100), search_radius_px=60)
+
+        self.assertIsNotNone(center)
+        self.assertAlmostEqual(center[0], 130.0, delta=2)
+        self.assertAlmostEqual(center[1], 100.0, delta=2)
+
+    def test_excluded_tag_box_is_ignored(self):
+        frame = np.full((200, 300, 3), 255, dtype=np.uint8)
+        cv.rectangle(frame, (110, 80), (150, 120), (10, 10, 10), -1)  # gripper
+        cv.rectangle(frame, (160, 80), (200, 120), (10, 10, 10), -1)  # tag beside it
+
+        center = detect_black_gripper_center(
+            frame, (130, 100), [(154, 74, 206, 126)], search_radius_px=60
+        )
+
+        self.assertIsNotNone(center)
+        self.assertAlmostEqual(center[0], 130.0, delta=2)
+
+    def test_blank_frame_returns_none(self):
+        frame = np.full((120, 160, 3), 255, dtype=np.uint8)
+        self.assertIsNone(
+            detect_black_gripper_center(frame, (80, 60), search_radius_px=40)
+        )
+
+    def test_reference_direction_ignores_arm_blob(self):
+        frame = np.full((220, 360, 3), 255, dtype=np.uint8)
+        cv.rectangle(frame, (110, 80), (150, 120), (10, 10, 10), -1)  # gripper at 130
+        cv.rectangle(frame, (150, 96), (255, 104), (10, 10, 10), -1)  # arm to the right
+
+        center = detect_black_gripper_center(
+            frame, (130, 100), search_radius_px=70, reference_px=(230, 100)
+        )
+
+        self.assertIsNotNone(center)
+        self.assertLess(abs(center[0] - 130.0), 8.0)
+
+
 class AutopilotDwellTests(unittest.TestCase):
     @staticmethod
     def make_dashboard(dwell="5"):
@@ -333,6 +376,19 @@ class CameraPickAndPlaceRouteTests(unittest.TestCase):
         open_index = next(i for i, r in enumerate(raws) if r.startswith("J5 180"))
         self.assertLess(close_index, open_index)
         self.assertTrue(any(ins.kind == "wait" for ins in instructions))
+        self.assertTrue(any(r.startswith("MOVE ") for r in raws))
+
+    def test_start_at_pick_skips_approach_and_closes_first(self):
+        dashboard = self.make_dashboard()
+
+        instructions, _max_jump = dashboard._camera_pick_and_place_instructions(
+            (120.0, 40.0, 0.0), (120.0, -40.0, 0.0), 40, start_at_pick=True
+        )
+
+        raws = [ins.raw for ins in instructions]
+        self.assertTrue(raws[0].startswith("J5 17"))
+        open_index = next(i for i, r in enumerate(raws) if r.startswith("J5 180"))
+        self.assertLess(0, open_index)
         self.assertTrue(any(r.startswith("MOVE ") for r in raws))
 
     def test_deposit_center_includes_plane_z(self):

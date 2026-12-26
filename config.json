@@ -183,6 +183,6 @@
       0.06827767242074323
     ],
     "grip_clearance_mm": 60.0,
-    "autopilot_dwell_s": 3.0
+    "autopilot_dwell_s": 1.0
   }
 }

@@ -288,6 +288,97 @@ def detect_apriltag_objects(
     return objects[:max_objects]
 
 
+GRIPPER_DARK_THRESHOLD = 85
+GRIPPER_SEARCH_RADIUS_MM = 35.0
+GRIPPER_MIN_PIXELS = 120
+
+
+def detect_black_gripper_center(
+    frame: np.ndarray,
+    expected_px: tuple[float, float],
+    exclude_boxes: tuple[tuple[float, float, float, float], ...] = (),
+    *,
+    search_radius_px: int = 52,
+    dark_threshold: int = GRIPPER_DARK_THRESHOLD,
+    min_pixels: int = GRIPPER_MIN_PIXELS,
+    reference_px: tuple[float, float] | None = None,
+    keep_fraction: float = 0.55,
+    weight_sigma_px: float | None = None,
+) -> tuple[float, float] | None:
+    """Estimate the centre of the black gripper jaws near a predicted pixel.
+
+    Experimental helper for visual-servo alignment.  It looks at dark pixels
+    inside a circular window centred on ``expected_px`` (the FK-predicted TCP
+    pixel).  ``exclude_boxes`` (x0, y0, x1, y1) let callers ignore the AprilTag
+    or other dark clutter.  ``reference_px`` is a pixel on the arm side (e.g.
+    the elbow); dark pixels are kept only on the gripper side of the arm (at
+    least ``keep_fraction`` of the way from the reference to ``expected_px``),
+    which removes the attached arm from the centroid so the result follows the
+    black jaws rather than the arm.  An optional Gaussian weight around
+    ``expected_px`` can be enabled with ``weight_sigma_px``; it is off by
+    default so the measured centre reflects the real jaw position instead of
+    being pulled back toward the FK-predicted TCP.
+    """
+    if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
+        return None
+    height, width = frame.shape[:2]
+    if height < 8 or width < 8 or search_radius_px <= 0:
+        return None
+
+    gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+    cx, cy = float(expected_px[0]), float(expected_px[1])
+    x0 = max(0, int(math.floor(cx - search_radius_px)))
+    x1 = min(width, int(math.ceil(cx + search_radius_px)) + 1)
+    y0 = max(0, int(math.floor(cy - search_radius_px)))
+    y1 = min(height, int(math.ceil(cy + search_radius_px)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    roi = gray[y0:y1, x0:x1]
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    mask = (roi < dark_threshold) & (
+        (xx - cx) ** 2 + (yy - cy) ** 2 <= search_radius_px ** 2
+    )
+    for box in exclude_boxes:
+        bx0, by0, bx1, by1 = (int(round(value)) for value in box)
+        ix0 = max(x0, bx0) - x0
+        ix1 = min(x1, bx1) - x0
+        iy0 = max(y0, by0) - y0
+        iy1 = min(y1, by1) - y0
+        if ix1 > ix0 and iy1 > iy0:
+            mask[iy0:iy1, ix0:ix1] = False
+
+    if int(np.count_nonzero(mask)) < min_pixels:
+        return None
+    ys, xs = np.nonzero(mask)
+    px = xs.astype(np.float64) + x0
+    py = ys.astype(np.float64) + y0
+
+    if reference_px is not None:
+        rx, ry = float(reference_px[0]), float(reference_px[1])
+        vx, vy = cx - rx, cy - ry
+        axis_length = math.hypot(vx, vy)
+        if axis_length > 1e-6:
+            ux, uy = vx / axis_length, vy / axis_length
+            projection = (px - rx) * ux + (py - ry) * uy
+            keep = projection >= keep_fraction * axis_length
+            if int(np.count_nonzero(keep)) >= min_pixels:
+                px, py = px[keep], py[keep]
+
+    if weight_sigma_px and weight_sigma_px > 0:
+        weights = np.exp(
+            -((px - cx) ** 2 + (py - cy) ** 2) / (2.0 * weight_sigma_px ** 2)
+        )
+        total = float(weights.sum())
+        if total <= 1e-9:
+            return None
+        return (
+            float((px * weights).sum() / total),
+            float((py * weights).sum() / total),
+        )
+    return float(px.mean()), float(py.mean())
+
+
 def _draw_tick(
     display: np.ndarray,
     center_x: float,

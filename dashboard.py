@@ -20,6 +20,7 @@ from camera import (
     ROBOT_VIEWPORT_WIDTH_MM,
     RobotCameraPicker,
     RectifiedCameraFeed,
+    detect_black_gripper_center,
     detect_robot_body_seam_angle,
     detect_apriltag_objects,
     draw_object_detections,
@@ -101,6 +102,18 @@ CAMERA_HOME_SERVO_DEG = (0.0, -90.0, 90.0, -80.0)
 # Autopilot: a detected tag held still this long triggers an automatic pick & place.
 AUTOPILOT_DEFAULT_DWELL_S = 5.0
 AUTOPILOT_STABLE_MOVE_PX = 12.0
+# Experimental visual-servo alignment for autopilot picks (black gripper).
+VISION_ALIGN_MIN_HOVER_MM = 20.0
+VISION_ALIGN_DESCEND_STEP_MM = 10.0
+VISION_ALIGN_TOLERANCE_MM = 3.5
+VISION_ALIGN_MAX_CORRECTION_MM = 10.0
+VISION_ALIGN_MAX_TOTAL_CORRECTIONS = 3
+VISION_ALIGN_MAX_CYCLES = 10
+VISION_ALIGN_SPEED_PERCENT = 50
+VISION_ALIGN_SETTLE_S = 0.35
+VISION_ALIGN_SEARCH_RADIUS_MM = 35.0
+VISION_ALIGN_DARK_THRESHOLD = 85
+VISION_ALIGN_TAG_MARGIN_PX = 8
 
 
 class RobotDashboard:
@@ -147,6 +160,9 @@ class RobotDashboard:
         self.autopilot_dwell_var = tk.StringVar(value=f"{AUTOPILOT_DEFAULT_DWELL_S:g}")
         self.autopilot_dwell_seconds = AUTOPILOT_DEFAULT_DWELL_S
         self._autopilot_track: dict[int, tuple[float, float, float]] = {}
+        self.camera_vision_align_var = tk.BooleanVar(value=False)
+        self._camera_vision_align_active = False
+        self._camera_vision_align_cancel: threading.Event | None = None
         self._detected_objects: list = []
         self._detected_objects_at = 0.0
         self._picked_object = None
@@ -527,6 +543,12 @@ class RobotDashboard:
         self.autopilot_dwell_spinbox.bind(
             "<Return>", self._camera_autopilot_commit_dwell_enter
         )
+        self.vision_align_check = ttk.Checkbutton(
+            detect_controls,
+            text="Vision align (exp)",
+            variable=self.camera_vision_align_var,
+        )
+        self.vision_align_check.pack(side="left", padx=(10, 2))
         ttk.Label(
             detect_controls,
             text="Only AprilTags (tagStandard41h12) are marked; other items are ignored. "
@@ -1397,6 +1419,8 @@ class RobotDashboard:
     def _camera_dry_run_changed(self, *_args) -> None:
         if self.dry_run_var.get() and self._camera_j1_cancel_event is not None:
             self._camera_j1_cancel_event.set()
+        if self.dry_run_var.get() and self._camera_vision_align_cancel is not None:
+            self._camera_vision_align_cancel.set()
         if self._camera_calibrating_tcp:
             self._camera_cancel_tcp_calibration(
                 "TCP calibration cancelled because dry-run mode changed."
@@ -1729,8 +1753,11 @@ class RobotDashboard:
         self.camera_picker.selected = None
         self.ik_2d_target_selected = False
         self._autopilot_track.clear()
-        if not self._camera_auto_detect_enabled() and self.camera_autopilot_var.get():
-            self.camera_autopilot_var.set(False)
+        if not self._camera_auto_detect_enabled():
+            if self.camera_autopilot_var.get():
+                self.camera_autopilot_var.set(False)
+            if self._camera_vision_align_cancel is not None:
+                self._camera_vision_align_cancel.set()
         if hasattr(self, "autopilot_check"):
             self.autopilot_check.configure(
                 state="normal" if self._camera_auto_detect_enabled() else "disabled"
@@ -1819,8 +1846,10 @@ class RobotDashboard:
     def _camera_autopilot_update(self, objects: list, now: float) -> None:
         deposit_box = self._deposit_box_px
         dwell = self._camera_autopilot_dwell_seconds()
-        busy = self._camera_pick_place_active or (
-            self.cycle_thread is not None and self.cycle_thread.is_alive()
+        busy = (
+            self._camera_pick_place_active
+            or getattr(self, "_camera_vision_align_active", False)
+            or (self.cycle_thread is not None and self.cycle_thread.is_alive())
         )
 
         present: dict[int, object] = {}
@@ -1892,15 +1921,319 @@ class RobotDashboard:
         for var, value in zip(self.ik_goto_vars, (target_x, target_y, plane_z_mm)):
             var.set(f"{value:.1f}")
         tag_label = obj.tag_id if getattr(obj, "tag_id", None) is not None else "?"
+        target_mm = (target_x, target_y, plane_z_mm)
+        vision_var = getattr(self, "camera_vision_align_var", None)
+        vision_requested = vision_var is not None and vision_var.get()
+        if (
+            vision_requested
+            and not self.dry_run_var.get()
+            and self.serial_link.connected
+            and self.hardware_armed
+        ):
+            self.camera_action_status_var.set(
+                f"Autopilot: tag {tag_label} held still -> vision align over "
+                f"X={target_x:.1f}, Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
+            )
+            self._camera_start_vision_align(obj, target_mm, deposit_mm)
+            return
         self.camera_action_status_var.set(
             f"Autopilot: tag {tag_label} held still -> picking at X={target_x:.1f}, "
             f"Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
         )
-        self._camera_pick_and_place_pick(
-            (target_x, target_y, plane_z_mm), deposit_mm, home_cycle=True
-        )
+        self._camera_pick_and_place_pick(target_mm, deposit_mm, home_cycle=True)
         # Restart tracking so the same tag cannot re-trigger while the cycle runs.
         self._autopilot_track.clear()
+
+    # ---------------------------------------------- vision align (experimental)
+    def _camera_start_vision_align(
+        self,
+        obj,
+        target_mm: tuple[float, float, float],
+        deposit_mm: tuple[float, float, float],
+    ) -> None:
+        if self._camera_vision_align_active:
+            return
+        if self.cycle_thread is not None and self.cycle_thread.is_alive():
+            return
+        speed_percent = self._camera_prepare_sequence()
+        if speed_percent is None:
+            return
+        cancel_event = threading.Event()
+        self._camera_vision_align_cancel = cancel_event
+        self._camera_vision_align_active = True
+        self._autopilot_track.clear()
+        tag_box = (
+            float(obj.x) - VISION_ALIGN_TAG_MARGIN_PX,
+            float(obj.y) - VISION_ALIGN_TAG_MARGIN_PX,
+            float(obj.x + obj.width) + VISION_ALIGN_TAG_MARGIN_PX,
+            float(obj.y + obj.height) + VISION_ALIGN_TAG_MARGIN_PX,
+        )
+        self.camera_action_status_var.set(
+            "Vision align: hovering over the tag to centre the black gripper…"
+        )
+        worker = threading.Thread(
+            target=self._camera_vision_align_worker,
+            args=(
+                (obj.center_x, obj.center_y),
+                tag_box,
+                target_mm,
+                deposit_mm,
+                speed_percent,
+                cancel_event,
+            ),
+            daemon=True,
+            name="camera-vision-align",
+        )
+        worker.start()
+
+    def _camera_vision_align_check_safety(self, cancel_event: threading.Event) -> None:
+        if cancel_event.is_set():
+            raise InterruptedError("Vision alignment was cancelled.")
+        if self.emergency_latched:
+            raise InterruptedError("E-stop triggered during vision alignment.")
+        if not self.hardware_armed:
+            raise InterruptedError("Servos were disarmed during vision alignment.")
+        if self.dry_run_var.get():
+            raise InterruptedError("Dry-run mode enabled during vision alignment.")
+        if not self.serial_link.connected:
+            raise RuntimeError("UART disconnected during vision alignment.")
+        if not self.camera_feed.connected:
+            raise RuntimeError("Camera feed stopped during vision alignment.")
+
+    def _camera_vision_send(
+        self, instruction: Instruction, cancel_event: threading.Event
+    ) -> None:
+        self._camera_vision_align_check_safety(cancel_event)
+        if instruction.kind == "wait":
+            cancel_event.wait(instruction.seconds or 0)
+            return
+        speed_percent = instruction.speed_percent or 100
+        timeout = max(ACK_TIMEOUT_S, 3.0 * 100 / max(1, speed_percent))
+        self.serial_link.send_and_wait_ack(instruction.raw, timeout, cancel_event)
+        if instruction.joints:
+            self.events.put(("sim", json.dumps(instruction.joints)))
+        deadline = time.monotonic() + VISION_ALIGN_SETTLE_S
+        while time.monotonic() < deadline:
+            self._camera_vision_align_check_safety(cancel_event)
+            cancel_event.wait(min(0.05, deadline - time.monotonic()))
+
+    def _camera_vision_move_to(
+        self,
+        x_mm: float,
+        y_mm: float,
+        z_mm: float,
+        reference_servo: list[float],
+        speed_percent: int,
+        cancel_event: threading.Event,
+    ) -> list[float] | None:
+        q, _message = self.ik.solve(
+            (x_mm / 1000.0, y_mm / 1000.0, z_mm / 1000.0),
+            self._ik_servo_to_q(reference_servo),
+        )
+        if q is None:
+            return None
+        servo = [round(value, 1) + 0.0 for value in self._ik_q_to_servo(q)]
+        instruction = Instruction(
+            "move",
+            self._ik_move_command(servo, speed_percent),
+            {index + 1: value for index, value in enumerate(servo)},
+            speed_percent=speed_percent,
+        )
+        self._camera_vision_send(instruction, cancel_event)
+        return servo
+
+    def _camera_vision_align_worker(
+        self,
+        goal_px: tuple[float, float],
+        tag_box: tuple[float, float, float, float],
+        target_mm: tuple[float, float, float],
+        deposit_mm: tuple[float, float, float],
+        speed_percent: int,
+        cancel_event: threading.Event,
+    ) -> None:
+        try:
+            self._camera_vision_align_check_safety(cancel_event)
+            align_speed = min(speed_percent, VISION_ALIGN_SPEED_PERCENT)
+            current_servo = self._ik_current_servo()
+            current_q = self._ik_servo_to_q(current_servo)
+            current_tcp = self.ik.tool_point(current_q)
+            pick_x, pick_y, pick_z = target_mm
+
+            # Approach height above the pick plane.  Keep it modest and try a
+            # lower hover if the high one is outside the arm's reach.
+            hover_min = max(self.grip_clearance_mm, VISION_ALIGN_MIN_HOVER_MM)
+            hover_candidates = [pick_z + hover_min]
+            fallback_hover = pick_z + max(
+                self.grip_clearance_mm, VISION_ALIGN_MIN_HOVER_MM / 2.0
+            )
+            if fallback_hover < hover_candidates[0] - 1e-6:
+                hover_candidates.append(fallback_hover)
+
+            approach = None
+            for hover_z in hover_candidates:
+                hover_m = hover_z / 1000.0
+                phases: list[tuple[str, tuple[float, float, float]]] = []
+                # Only lift first when starting below the hover height; when
+                # already high (home) travel straight to the hover point so we
+                # never request an unreachable height above the home pose.
+                if current_tcp[2] < hover_m - 1e-4:
+                    phases.append(("Align lift", (current_tcp[0], current_tcp[1], hover_m)))
+                phases.append(("Align travel", (pick_x / 1000.0, pick_y / 1000.0, hover_m)))
+                try:
+                    instructions, servo, _q, _max_jump = self._camera_ik_route(
+                        phases, align_speed, current_servo, current_q
+                    )
+                except ValueError:
+                    continue
+                approach = (hover_z, instructions, servo)
+                break
+            if approach is None:
+                raise RuntimeError("No reachable hover pose above the tag.")
+            hover_z, instructions, servo = approach
+            for instruction in instructions:
+                self._camera_vision_send(instruction, cancel_event)
+
+            goal_robot = self.camera_picker.pixel_to_robot_mm(goal_px[0], goal_px[1])
+            search_radius_px = max(
+                12,
+                int(
+                    round(
+                        VISION_ALIGN_SEARCH_RADIUS_MM
+                        * (RECTIFIED_WIDTH - 1)
+                        / ROBOT_VIEWPORT_WIDTH_MM
+                    )
+                ),
+            )
+            aligned_x, aligned_y = pick_x, pick_y
+            align_z = hover_z
+            corrections_left = VISION_ALIGN_MAX_TOTAL_CORRECTIONS
+            previous_error: float | None = None
+            error_mm: float | None = None
+            for _cycle in range(VISION_ALIGN_MAX_CYCLES):
+                self._camera_vision_align_check_safety(cancel_event)
+                frame, _status, active = self.camera_feed.snapshot()
+                if frame is None or not active:
+                    raise RuntimeError("No camera frame during vision alignment.")
+                fk_points = self.ik.fk(self._ik_servo_to_q(servo))
+                predicted_tcp = fk_points[-1]
+                expected_px = self.camera_picker.robot_mm_to_pixel(
+                    predicted_tcp[0] * 1000.0, predicted_tcp[1] * 1000.0
+                )
+                reference_px = None
+                if len(fk_points) >= 3:
+                    elbow = fk_points[-3]
+                    reference_px = self.camera_picker.robot_mm_to_pixel(
+                        elbow[0] * 1000.0, elbow[1] * 1000.0
+                    )
+                gripper_px = detect_black_gripper_center(
+                    frame,
+                    expected_px,
+                    (tag_box,),
+                    search_radius_px=search_radius_px,
+                    dark_threshold=VISION_ALIGN_DARK_THRESHOLD,
+                    reference_px=reference_px,
+                )
+                if gripper_px is None:
+                    break
+                gripper_robot = self.camera_picker.pixel_to_robot_mm(
+                    gripper_px[0], gripper_px[1]
+                )
+                error_x = goal_robot[0] - gripper_robot[0]
+                error_y = goal_robot[1] - gripper_robot[1]
+                error_mm = math.hypot(error_x, error_y)
+
+                # Only correct when the error is clearly improving, so the
+                # servo cannot bounce back and forth on measurement noise.
+                improving = previous_error is None or error_mm < previous_error - 0.5
+                if (
+                    error_mm > VISION_ALIGN_TOLERANCE_MM
+                    and corrections_left > 0
+                    and improving
+                ):
+                    scale = min(1.0, VISION_ALIGN_MAX_CORRECTION_MM / error_mm)
+                    candidate_x = aligned_x + error_x * scale
+                    candidate_y = aligned_y + error_y * scale
+                    previous_error = error_mm
+                    moved = self._camera_vision_move_to(
+                        candidate_x,
+                        candidate_y,
+                        align_z,
+                        servo,
+                        align_speed,
+                        cancel_event,
+                    )
+                    if moved is None:
+                        break
+                    aligned_x, aligned_y, servo = candidate_x, candidate_y, moved
+                    corrections_left -= 1
+                    continue
+
+                # Centred, out of correction budget, or no longer improving:
+                # stop tuning XY and descend one slow step.
+                previous_error = error_mm
+                if align_z <= pick_z + 1e-6:
+                    break
+                next_z = max(pick_z, align_z - VISION_ALIGN_DESCEND_STEP_MM)
+                moved = self._camera_vision_move_to(
+                    aligned_x,
+                    aligned_y,
+                    next_z,
+                    servo,
+                    align_speed,
+                    cancel_event,
+                )
+                if moved is None:
+                    break
+                align_z = next_z
+                servo = moved
+                if align_z <= pick_z + 1e-6:
+                    break
+
+            at_pick = align_z <= pick_z + 1e-6
+            if error_mm is not None and error_mm <= VISION_ALIGN_TOLERANCE_MM:
+                note = f"Vision align: gripper centred (residual {error_mm:.1f} mm)."
+            elif error_mm is not None:
+                note = (
+                    f"Vision align: residual {error_mm:.1f} mm, lowering from "
+                    f"Z={align_z:.1f} mm."
+                )
+            else:
+                note = "Vision align: gripper not detected; using mapped target."
+            self.events.put((
+                "vision_align_done",
+                json.dumps({
+                    "pick": [aligned_x, aligned_y, pick_z],
+                    "deposit": [deposit_mm[0], deposit_mm[1], deposit_mm[2]],
+                    "error_mm": error_mm,
+                    "at_pick": at_pick,
+                    "note": note,
+                }),
+            ))
+        except InterruptedError as exc:
+            self.events.put(("vision_align_error", str(exc)))
+        except Exception as exc:
+            self.events.put(("vision_align_error", str(exc)))
+
+    def _camera_vision_align_finished(self, payload: str) -> None:
+        try:
+            data = json.loads(payload)
+            pick = tuple(float(value) for value in data.get("pick", ()))
+            deposit = tuple(float(value) for value in data.get("deposit", ()))
+            if len(pick) != 3 or len(deposit) != 3:
+                raise ValueError
+        except (ValueError, TypeError):
+            self.camera_action_status_var.set("Vision align produced an invalid result.")
+            return
+        note = data.get("note")
+        if note:
+            self.camera_action_status_var.set(str(note))
+        self._camera_pick_and_place_pick(
+            pick,
+            deposit,
+            home_cycle=False,
+            end_at_home=True,
+            start_at_pick=bool(data.get("at_pick")),
+        )
 
     def _camera_robot_exclusion_mask(self, frame_shape) -> np.ndarray | None:
         """Mask the robot base and arm so it is never detected as an object."""
@@ -2199,7 +2532,11 @@ class RobotDashboard:
         deposit_mm: tuple[float, float, float],
         speed_percent: int,
         home_cycle: bool = False,
+        end_at_home: bool | None = None,
+        start_at_pick: bool = False,
     ) -> tuple[list[Instruction], float]:
+        if end_at_home is None:
+            end_at_home = home_cycle
         if home_cycle:
             current_servo = self._camera_home_servo()
         else:
@@ -2209,7 +2546,11 @@ class RobotDashboard:
         pick = tuple(value / 1000 for value in pick_mm)
         deposit = tuple(value / 1000 for value in deposit_mm)
         clearance_m = self.grip_clearance_mm / 1000
-        if home_cycle:
+        if start_at_pick:
+            # Vision align already lowered the gripper onto the object.
+            route_z = max(pick[2], deposit[2]) + clearance_m
+            pick_phases = []
+        elif home_cycle:
             # The home pose is folded and high; lifting above it leaves the
             # reachable workspace. Travel at pick/deposit height + clearance.
             route_z = max(pick[2], deposit[2]) + clearance_m
@@ -2264,12 +2605,17 @@ class RobotDashboard:
         if home_cycle:
             home = self._camera_home_instruction(speed_percent)
             instructions = [home, *instructions, home]
+        elif end_at_home:
+            instructions = [*instructions, self._camera_home_instruction(speed_percent)]
         return instructions, max_jump
 
     def _camera_go_home(self) -> None:
         """Move the arm to the auto-detect home pose (J1=0,J2=-90,J3=90,J4=-80)."""
         if self.emergency_latched:
             self.camera_action_status_var.set("Home move blocked by the active E-stop.")
+            return
+        if getattr(self, "_camera_vision_align_active", False):
+            self.camera_action_status_var.set("Wait for vision alignment to finish.")
             return
         if self._camera_calibrating_tcp or self._camera_j1_calibration_active:
             self.camera_action_status_var.set("Finish camera calibration before moving home.")
@@ -2306,6 +2652,11 @@ class RobotDashboard:
             return None
         if self.emergency_latched:
             self.camera_action_status_var.set("Mode is blocked by the active E-stop.")
+            return None
+        if getattr(self, "_camera_vision_align_active", False):
+            self.camera_action_status_var.set(
+                "Wait for vision alignment to finish before starting a move."
+            )
             return None
         if self.cycle_thread is not None and self.cycle_thread.is_alive():
             self.camera_action_status_var.set("Wait for the current robot sequence to finish.")
@@ -2370,13 +2721,20 @@ class RobotDashboard:
         pick_mm: tuple[float, float, float],
         deposit_mm: tuple[float, float, float],
         home_cycle: bool = False,
+        end_at_home: bool | None = None,
+        start_at_pick: bool = False,
     ) -> None:
         speed_percent = self._camera_prepare_sequence()
         if speed_percent is None:
             return
         try:
             instructions, max_jump = self._camera_pick_and_place_instructions(
-                pick_mm, deposit_mm, speed_percent, home_cycle=home_cycle
+                pick_mm,
+                deposit_mm,
+                speed_percent,
+                home_cycle=home_cycle,
+                end_at_home=end_at_home,
+                start_at_pick=start_at_pick,
             )
         except ValueError as exc:
             self.camera_action_status_var.set(f"Pick & place route rejected: {exc}")
@@ -2398,7 +2756,12 @@ class RobotDashboard:
             self.camera_action_status_var.set("Pick & place route cancelled.")
             return
 
-        home_note = " (home → pick & place → home)" if home_cycle else ""
+        if home_cycle:
+            home_note = " (home → pick & place → home)"
+        elif end_at_home:
+            home_note = " (pick & place → home)"
+        else:
+            home_note = ""
         self.camera_action_status_var.set(
             f"Pick & place at {speed_percent}% speed: pick "
             f"({pick_mm[0]:.1f}, {pick_mm[1]:.1f}) → deposit "
@@ -3287,6 +3650,8 @@ class RobotDashboard:
 
     def stop_cycle(self) -> None:
         self.stop_event.set()
+        if self._camera_vision_align_cancel is not None:
+            self._camera_vision_align_cancel.set()
         if self.serial_link.connected:
             try:
                 self.serial_link.send("STOP")
@@ -3303,6 +3668,8 @@ class RobotDashboard:
             )
         if self._camera_j1_cancel_event is not None:
             self._camera_j1_cancel_event.set()
+        if self._camera_vision_align_cancel is not None:
+            self._camera_vision_align_cancel.set()
         self.stop_event.set()
         if self.serial_link.connected:
             try:
@@ -4022,6 +4389,9 @@ class RobotDashboard:
         if self._camera_j1_calibration_active:
             self.ik_status_var.set("IK moves are disabled during automatic J1 calibration.")
             return False
+        if getattr(self, "_camera_vision_align_active", False):
+            self.ik_status_var.set("Wait for vision alignment to finish.")
+            return False
         if self.emergency_latched:
             self._log("Không thể jog IK: đang khóa E-stop.")
             return False
@@ -4381,6 +4751,14 @@ class RobotDashboard:
                     angles = {int(k): float(v) for k, v in json.loads(payload).items()}
                     self._apply_angle_update(angles)
                     self.viewer.set_angles(angles)
+                elif kind == "vision_align_done":
+                    self._camera_vision_align_active = False
+                    self._camera_vision_align_cancel = None
+                    self._camera_vision_align_finished(payload)
+                elif kind == "vision_align_error":
+                    self._camera_vision_align_active = False
+                    self._camera_vision_align_cancel = None
+                    self.camera_action_status_var.set(f"Vision align stopped: {payload}")
                 elif kind == "camera_calibration_done":
                     self._camera_j1_calibration_succeeded(payload)
                 elif kind == "camera_calibration_error":
