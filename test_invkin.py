@@ -251,6 +251,56 @@ class WorkspaceObjectDetectionTests(unittest.TestCase):
         self.assertEqual(detect_workspace_objects(frame, exclude_mask=exclude), [])
 
 
+class AutopilotDwellTests(unittest.TestCase):
+    @staticmethod
+    def make_dashboard(dwell="5"):
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard._autopilot_track = {}
+        dashboard._camera_pick_place_active = False
+        dashboard.cycle_thread = None
+        dashboard._deposit_box_px = None
+        dashboard.autopilot_dwell_seconds = float(dwell)
+        dashboard.autopilot_dwell_var = SimpleNamespace(get=lambda: dwell)
+        dashboard.picked = []
+        dashboard._camera_autopilot_pick = lambda obj: dashboard.picked.append(obj)
+        return dashboard
+
+    def test_tag_must_hold_still_for_dwell_before_pick(self):
+        dashboard = self.make_dashboard("5")
+        tag = SimpleNamespace(tag_id=3, center_x=100.0, center_y=80.0)
+        dashboard._camera_autopilot_update([tag], 10.0)
+        dashboard._camera_autopilot_update([tag], 14.9)
+        self.assertEqual(dashboard.picked, [])
+        dashboard._camera_autopilot_update([tag], 15.1)
+        self.assertEqual([obj.tag_id for obj in dashboard.picked], [3])
+
+    def test_missing_tag_resets_dwell(self):
+        dashboard = self.make_dashboard("5")
+        tag = SimpleNamespace(tag_id=3, center_x=100.0, center_y=80.0)
+        dashboard._camera_autopilot_update([tag], 0.0)
+        dashboard._camera_autopilot_update([], 2.0)  # tag disappeared
+        dashboard._camera_autopilot_update([tag], 4.0)  # reappears, dwell restarts
+        dashboard._camera_autopilot_update([tag], 6.0)
+        self.assertEqual(dashboard.picked, [])
+
+    def test_tag_in_deposit_zone_is_ignored(self):
+        dashboard = self.make_dashboard("5")
+        dashboard._deposit_box_px = (90, 70, 120, 100)
+        tag = SimpleNamespace(tag_id=7, center_x=100.0, center_y=80.0)
+        dashboard._camera_autopilot_update([tag], 0.0)
+        dashboard._camera_autopilot_update([tag], 10.0)
+        self.assertEqual(dashboard.picked, [])
+
+    def test_moving_tag_restarts_dwell(self):
+        dashboard = self.make_dashboard("5")
+        tag = SimpleNamespace(tag_id=1, center_x=100.0, center_y=80.0)
+        dashboard._camera_autopilot_update([tag], 0.0)
+        tag.center_x = 140.0
+        dashboard._camera_autopilot_update([tag], 4.0)
+        dashboard._camera_autopilot_update([tag], 6.0)
+        self.assertEqual(dashboard.picked, [])
+
+
 class CameraPickAndPlaceRouteTests(unittest.TestCase):
     @staticmethod
     def make_dashboard():

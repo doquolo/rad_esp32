@@ -21,7 +21,7 @@ from camera import (
     RobotCameraPicker,
     RectifiedCameraFeed,
     detect_robot_body_seam_angle,
-    detect_workspace_objects,
+    detect_apriltag_objects,
     draw_object_detections,
     encode_rgb_ppm,
     validate_camera_origin_px,
@@ -98,6 +98,9 @@ ROBOT_EXCLUSION_BASE_RADIUS_MM = 75.0
 GRIP_SETTLE_WAIT_S = 0.4
 # Auto-detect mode parks at this joint pose before and after each move.
 CAMERA_HOME_SERVO_DEG = (0.0, -90.0, 90.0, -80.0)
+# Autopilot: a detected tag held still this long triggers an automatic pick & place.
+AUTOPILOT_DEFAULT_DWELL_S = 5.0
+AUTOPILOT_STABLE_MOVE_PX = 12.0
 
 
 class RobotDashboard:
@@ -140,6 +143,10 @@ class RobotDashboard:
         self.gripper_level_var = tk.DoubleVar(value=0.0)  # 0 = open/release, 100 = close command
         self.camera_grip_mode_var = tk.BooleanVar(value=False)
         self.camera_pick_mode_var = tk.StringVar(value="manual")
+        self.camera_autopilot_var = tk.BooleanVar(value=False)
+        self.autopilot_dwell_var = tk.StringVar(value=f"{AUTOPILOT_DEFAULT_DWELL_S:g}")
+        self.autopilot_dwell_seconds = AUTOPILOT_DEFAULT_DWELL_S
+        self._autopilot_track: dict[int, tuple[float, float, float]] = {}
         self._detected_objects: list = []
         self._detected_objects_at = 0.0
         self._picked_object = None
@@ -238,6 +245,16 @@ class RobotDashboard:
                         "Saved grip clearance is invalid; using 10 mm."
                     )
                     self.grip_clearance_var.set("10")
+                try:
+                    dwell = float(
+                        camera_cfg.get("autopilot_dwell_s", AUTOPILOT_DEFAULT_DWELL_S)
+                    )
+                    if not math.isfinite(dwell) or dwell <= 0:
+                        raise ValueError
+                    self.autopilot_dwell_seconds = dwell
+                except (TypeError, ValueError):
+                    self.autopilot_dwell_seconds = AUTOPILOT_DEFAULT_DWELL_S
+                self.autopilot_dwell_var.set(f"{self.autopilot_dwell_seconds:g}")
             viewer_mode = cfg.get("viewer_mode", "embedded")
             self.viewer_mode_var.set(viewer_mode if viewer_mode in ("embedded", "external") else "embedded")
             if self.min_deg >= self.max_deg or self.gripper_min_deg >= self.gripper_max_deg:
@@ -294,6 +311,7 @@ class RobotDashboard:
                 "origin_px": self.camera_picker.origin,
                 "xy_offset_mm": list(self.camera_picker.xy_offset_mm),
                 "grip_clearance_mm": self.grip_clearance_mm,
+                "autopilot_dwell_s": self.autopilot_dwell_seconds,
             },
         }
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -480,15 +498,39 @@ class RobotDashboard:
         ).pack(side="left", padx=3)
         ttk.Radiobutton(
             detect_controls,
-            text="Auto-detect objects",
+            text="Auto-detect AprilTag",
             variable=self.camera_pick_mode_var,
             value="auto",
             command=self._camera_pick_mode_changed,
         ).pack(side="left", padx=3)
+        self.autopilot_check = ttk.Checkbutton(
+            detect_controls,
+            text="Autopilot",
+            variable=self.camera_autopilot_var,
+            command=self._camera_autopilot_toggled,
+            state="normal" if self._camera_auto_detect_enabled() else "disabled",
+        )
+        self.autopilot_check.pack(side="left", padx=(10, 2))
+        ttk.Label(detect_controls, text="Hold (s)").pack(side="left", padx=(4, 2))
+        self.autopilot_dwell_spinbox = ttk.Spinbox(
+            detect_controls,
+            from_=1,
+            to=120,
+            increment=1,
+            width=4,
+            textvariable=self.autopilot_dwell_var,
+        )
+        self.autopilot_dwell_spinbox.pack(side="left")
+        self.autopilot_dwell_spinbox.bind(
+            "<FocusOut>", self._camera_autopilot_commit_dwell
+        )
+        self.autopilot_dwell_spinbox.bind(
+            "<Return>", self._camera_autopilot_commit_dwell_enter
+        )
         ttk.Label(
             detect_controls,
-            text="White board = background; non-white objects are marked (robot excluded). "
-                 "Click an object to pick it (✓). Drag a rectangle to define the deposit zone, "
+            text="Only AprilTags (tagStandard41h12) are marked; other items are ignored. "
+                 "Click a tag to pick it (✓). Drag a rectangle to define the deposit zone, "
                  "then press Enter to pick & place.",
             foreground="#667085",
         ).pack(side="left", padx=8)
@@ -598,8 +640,11 @@ class RobotDashboard:
         ttk.Checkbutton(general, text="Repeat program", variable=self.repeat_var).grid(
             row=2, column=0, columnspan=2, sticky="w", pady=5
         )
+        ttk.Label(general, text="Autopilot hold time (s)").grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Spinbox(general, from_=1, to=120, increment=1, width=10,
+                    textvariable=self.autopilot_dwell_var).grid(row=3, column=1, sticky="w", padx=8)
         ttk.Label(general, text="Use dry run to validate a program without moving the robot.",
-                  wraplength=500, justify="left").grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+                  wraplength=500, justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         values = {
             "min_deg": self.min_deg, "max_deg": self.max_deg,
@@ -683,8 +728,11 @@ class RobotDashboard:
             baud = int(self.baud_var.get())
             limits = {key: float(var.get()) for key, var in self.settings_limit_vars.items()}
             urdf_path = self.ik_urdf_var.get().strip()
+            autopilot_dwell = float(self.autopilot_dwell_var.get())
             if baud <= 0:
                 raise ValueError("Baud rate must be positive.")
+            if not math.isfinite(autopilot_dwell) or autopilot_dwell <= 0:
+                raise ValueError("Autopilot hold time must be a positive number of seconds.")
             if not urdf_path or not Path(urdf_path).is_file():
                 raise ValueError("Choose an existing URDF model file.")
             if limits["min_deg"] >= limits["max_deg"]:
@@ -717,6 +765,8 @@ class RobotDashboard:
         old_viewer_mode = self.viewer.mode
         for key, value in limits.items():
             setattr(self, key, value)
+        self.autopilot_dwell_seconds = autopilot_dwell
+        self.autopilot_dwell_var.set(f"{autopilot_dwell:g}")
         active_serial = getattr(self.serial_link, "ser", None)
         if active_serial is not None and active_serial.is_open and active_serial.baudrate != baud:
             self.serial_link.disconnect()
@@ -1678,10 +1728,17 @@ class RobotDashboard:
         self._deposit_drag_canvas = None
         self.camera_picker.selected = None
         self.ik_2d_target_selected = False
+        self._autopilot_track.clear()
+        if not self._camera_auto_detect_enabled() and self.camera_autopilot_var.get():
+            self.camera_autopilot_var.set(False)
+        if hasattr(self, "autopilot_check"):
+            self.autopilot_check.configure(
+                state="normal" if self._camera_auto_detect_enabled() else "disabled"
+            )
         if self._camera_auto_detect_enabled():
             self.camera_action_status_var.set(
-                "Auto-detect on: non-white objects are marked. Click an object to pick it, "
-                "drag to draw a deposit zone, then press Enter to pick & place."
+                "Auto-detect on: only AprilTags (tagStandard41h12) are marked. Click a tag "
+                "to pick it, drag to draw a deposit zone, then press Enter to pick & place."
             )
             self._camera_go_home()
         else:
@@ -1694,9 +1751,156 @@ class RobotDashboard:
             return
         self._detected_objects_at = now
         exclude_mask = self._camera_robot_exclusion_mask(frame.shape)
-        self._detected_objects = detect_workspace_objects(
-            frame, exclude_mask=exclude_mask
+        try:
+            self._detected_objects = detect_apriltag_objects(
+                frame, exclude_mask=exclude_mask
+            )
+        except RuntimeError as exc:
+            self._detected_objects = []
+            self.camera_action_status_var.set(str(exc))
+        autopilot_var = getattr(self, "camera_autopilot_var", None)
+        if (
+            autopilot_var is not None
+            and autopilot_var.get()
+            and self._camera_auto_detect_enabled()
+        ):
+            self._camera_autopilot_update(self._detected_objects, now)
+        else:
+            self._autopilot_track.clear()
+
+    def _camera_autopilot_dwell_seconds(self) -> float:
+        try:
+            value = float(self.autopilot_dwell_var.get())
+        except (TypeError, ValueError):
+            return self.autopilot_dwell_seconds
+        if not math.isfinite(value) or value <= 0:
+            return self.autopilot_dwell_seconds
+        return value
+
+    def _camera_autopilot_commit_dwell(self, _event=None) -> None:
+        value = min(600.0, max(0.5, self._camera_autopilot_dwell_seconds()))
+        self.autopilot_dwell_seconds = value
+        self.autopilot_dwell_var.set(f"{value:g}")
+        self._save_config()
+
+    def _camera_autopilot_commit_dwell_enter(self, event=None) -> str:
+        self._camera_autopilot_commit_dwell(event)
+        return "break"
+
+    def _camera_autopilot_toggled(self) -> None:
+        self._autopilot_track.clear()
+        if self.camera_autopilot_var.get():
+            if not self._camera_auto_detect_enabled():
+                self.camera_autopilot_var.set(False)
+                self.camera_action_status_var.set(
+                    "Autopilot needs the Auto-detect AprilTag pick mode."
+                )
+                return
+            dwell = self._camera_autopilot_dwell_seconds()
+            if self._deposit_box_px is None:
+                self.camera_action_status_var.set(
+                    "Autopilot on: drag a deposit zone on the feed. Any AprilTag held "
+                    f"still for {dwell:g} s is picked and placed automatically."
+                )
+            else:
+                self.camera_action_status_var.set(
+                    f"Autopilot on: any AprilTag held still for {dwell:g} s is picked "
+                    "and placed automatically."
+                )
+        else:
+            self.camera_action_status_var.set("Autopilot off.")
+        self._render_camera_frame()
+
+    @staticmethod
+    def _pixel_in_box(x: float, y: float, box: tuple[int, int, int, int]) -> bool:
+        x1, y1, x2, y2 = box
+        return x1 <= x <= x2 and y1 <= y <= y2
+
+    def _camera_autopilot_update(self, objects: list, now: float) -> None:
+        deposit_box = self._deposit_box_px
+        dwell = self._camera_autopilot_dwell_seconds()
+        busy = self._camera_pick_place_active or (
+            self.cycle_thread is not None and self.cycle_thread.is_alive()
         )
+
+        present: dict[int, object] = {}
+        for obj in objects:
+            tag_id = getattr(obj, "tag_id", None)
+            if tag_id is None:
+                continue
+            if deposit_box is not None and self._pixel_in_box(
+                obj.center_x, obj.center_y, deposit_box
+            ):
+                continue  # tag already inside the deposit zone
+            present[tag_id] = obj
+
+        for key in list(self._autopilot_track):
+            if key not in present:
+                del self._autopilot_track[key]
+
+        if busy:
+            for key, obj in present.items():
+                self._autopilot_track[key] = (now, obj.center_x, obj.center_y)
+            return
+
+        for key, obj in present.items():
+            entry = self._autopilot_track.get(key)
+            if entry is None:
+                self._autopilot_track[key] = (now, obj.center_x, obj.center_y)
+                continue
+            first_seen, previous_x, previous_y = entry
+            if math.hypot(obj.center_x - previous_x, obj.center_y - previous_y) > AUTOPILOT_STABLE_MOVE_PX:
+                self._autopilot_track[key] = (now, obj.center_x, obj.center_y)
+                continue
+            self._autopilot_track[key] = (first_seen, obj.center_x, obj.center_y)
+            if now - first_seen >= dwell:
+                # Restart the timer so a tag that cannot be picked yet (no deposit
+                # zone, not armed, ...) waits another dwell before retrying.
+                self._autopilot_track[key] = (now, obj.center_x, obj.center_y)
+                self._camera_autopilot_pick(obj)
+                return
+
+    def _camera_autopilot_pick(self, obj) -> None:
+        deposit_box = self._deposit_box_px
+        if deposit_box is None:
+            self.camera_action_status_var.set(
+                "Autopilot: drag a deposit zone on the feed to enable automatic pick & place."
+            )
+            return
+        if self.camera_picker.origin is None:
+            self.camera_action_status_var.set(
+                "Autopilot: calibrate the J1 origin before picking a tag."
+            )
+            return
+        plane_z_mm = self._ik_2d_height_mm()
+        if plane_z_mm is None:
+            self.camera_action_status_var.set(
+                "Autopilot: Z plane must be a finite value in millimetres."
+            )
+            return
+        deposit_mm = self._camera_deposit_center_mm(plane_z_mm)
+        if deposit_mm is None:
+            return
+        target_x, target_y = self.camera_picker.pixel_to_robot_mm(
+            obj.center_x, obj.center_y
+        )
+        self._picked_object = obj
+        self.camera_picker.selected = (
+            round(obj.center_x), round(obj.center_y), target_x, target_y
+        )
+        self.ik_2d_target_selected = True
+        for var, value in zip(self.ik_goto_vars, (target_x, target_y, plane_z_mm)):
+            var.set(f"{value:.1f}")
+        tag_label = obj.tag_id if getattr(obj, "tag_id", None) is not None else "?"
+        self.camera_action_status_var.set(
+            f"Autopilot: tag {tag_label} held still -> picking at X={target_x:.1f}, "
+            f"Y={target_y:.1f}, Z={plane_z_mm:.1f} mm."
+        )
+        self._camera_pick_and_place_pick(
+            (target_x, target_y, plane_z_mm), deposit_mm, home_cycle=True
+        )
+        # Restart tracking so the same tag cannot re-trigger while the cycle runs.
+        self._autopilot_track.clear()
 
     def _camera_robot_exclusion_mask(self, frame_shape) -> np.ndarray | None:
         """Mask the robot base and arm so it is never detected as an object."""
@@ -1792,7 +1996,7 @@ class RobotDashboard:
         self.ik_2d_target_selected = False
         objects = self._detected_objects
         if not objects:
-            self.camera_action_status_var.set("No objects detected on the table yet.")
+            self.camera_action_status_var.set("No AprilTags detected on the table yet.")
             return
         chosen_index = None
         chosen = None
@@ -1812,7 +2016,7 @@ class RobotDashboard:
             and chosen.y - 12 <= y <= chosen.y + chosen.height + 12
         )
         if not near:
-            self.camera_action_status_var.set("Click on a detected object to pick it.")
+            self.camera_action_status_var.set("Click on a detected AprilTag to pick it.")
             return
         plane_z_mm = self._ik_2d_height_mm()
         if plane_z_mm is None:
@@ -1833,8 +2037,8 @@ class RobotDashboard:
         else:
             prompt = "press Enter to move (grip approach)"
         self.camera_action_status_var.set(
-            f"Object #{chosen_index + 1} picked at X={target_x:.1f}, Y={target_y:.1f}, "
-            f"Z={plane_z_mm:.1f} mm · {prompt}."
+            f"Tag {chosen.tag_id if chosen.tag_id is not None else chosen_index + 1} picked at "
+            f"X={target_x:.1f}, Y={target_y:.1f}, Z={plane_z_mm:.1f} mm · {prompt}."
         )
 
     def _camera_clear_target(self) -> None:

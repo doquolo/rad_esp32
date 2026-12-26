@@ -104,7 +104,7 @@ def robot_mm_to_rectified_pixel(
 
 @dataclass(frozen=True)
 class DetectedObject:
-    """A non-white blob segmented from the white work-table surface."""
+    """A detected object (AprilTag or non-white blob) on the work-table surface."""
 
     x: int
     y: int
@@ -113,6 +113,7 @@ class DetectedObject:
     area: float
     center_x: float
     center_y: float
+    tag_id: int | None = None
 
 
 OBJECT_WHITE_SATURATION_MAX = 70
@@ -195,6 +196,98 @@ def detect_workspace_objects(
     return objects[:max_objects]
 
 
+APRILTAG_FAMILY = "tagStandard41h12"
+_apriltag_detectors: dict[str, object] = {}
+_apriltag_lock = threading.Lock()
+
+
+def _get_apriltag_detector(family: str) -> object:
+    with _apriltag_lock:
+        detector = _apriltag_detectors.get(family)
+        if detector is not None:
+            return detector
+        try:
+            from pupil_apriltags import Detector
+        except ImportError as exc:
+            raise RuntimeError(
+                "AprilTag detection needs the 'pupil-apriltags' package. "
+                "Install it with 'pip install pupil-apriltags'."
+            ) from exc
+        detector = Detector(
+            families=family,
+            quad_decimate=1.0,
+            refine_edges=True,
+        )
+        _apriltag_detectors[family] = detector
+        return detector
+
+
+def detect_apriltag_objects(
+    frame: np.ndarray,
+    *,
+    family: str = APRILTAG_FAMILY,
+    max_objects: int = OBJECT_MAX_COUNT,
+    exclude_mask: np.ndarray | None = None,
+) -> list[DetectedObject]:
+    """Detect only AprilTags of the given family (default ``tagStandard41h12``).
+
+    Used by auto-detect mode so the robot only reacts to a tag and ignores
+    other non-white items on the table.  ``exclude_mask`` (same HxW shape) can
+    zero out areas such as the robot arm.  Returns tags ordered largest first.
+    """
+    if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
+        return []
+    height, width = frame.shape[:2]
+    if height < 8 or width < 8:
+        return []
+
+    gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+    detector = _get_apriltag_detector(family)
+    detections = detector.detect(gray)
+    mirrored = False
+    if not detections:
+        # The rectified camera feed is horizontally mirrored to match the robot
+        # axes, but AprilTags are not mirror-symmetric and will not decode in a
+        # flipped image.  Retry on the un-mirrored frame and map results back.
+        detections = detector.detect(cv.flip(gray, 1))
+        mirrored = bool(detections)
+
+    objects: list[DetectedObject] = []
+    for detection in detections:
+        corners = np.asarray(detection.corners, dtype=np.float64)
+        center_x, center_y = (float(value) for value in detection.center)
+        if mirrored:
+            corners[:, 0] = (width - 1) - corners[:, 0]
+            center_x = (width - 1) - center_x
+        if exclude_mask is not None and exclude_mask.shape[:2] == (height, width):
+            mask_x = min(width - 1, max(0, round(center_x)))
+            mask_y = min(height - 1, max(0, round(center_y)))
+            if exclude_mask[mask_y, mask_x] > 0:
+                continue
+        min_x, min_y = corners.min(axis=0)
+        max_x, max_y = corners.max(axis=0)
+        x0 = max(0, int(math.floor(min_x)))
+        y0 = max(0, int(math.floor(min_y)))
+        x1 = min(width - 1, int(math.ceil(max_x)))
+        y1 = min(height - 1, int(math.ceil(max_y)))
+        area = float(cv.contourArea(corners.astype(np.float32)))
+        objects.append(
+            DetectedObject(
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                area,
+                center_x,
+                center_y,
+                int(detection.tag_id),
+            )
+        )
+
+    objects.sort(key=lambda obj: obj.area, reverse=True)
+    return objects[:max_objects]
+
+
 def _draw_tick(
     display: np.ndarray,
     center_x: float,
@@ -233,9 +326,10 @@ def draw_object_detections(
             2 if picked else 1,
             cv.LINE_AA,
         )
+        label = f"ID {obj.tag_id}" if obj.tag_id is not None else f"#{index + 1}"
         cv.putText(
             display,
-            f"#{index + 1}",
+            label,
             (obj.x, max(14, obj.y - 6)),
             cv.FONT_HERSHEY_SIMPLEX,
             0.5,
