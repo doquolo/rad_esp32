@@ -10,9 +10,9 @@ try:
 except ImportError:
     GIT_REV = "dev"
 
-APP_VERSION = f"1.0.0+{GIT_REV}"
+APP_VERSION = f"{GIT_REV}"
 
-APP_TITLE = f"EasyBot - {APP_VERSION}"
+APP_TITLE = f"EasyBot (Build {APP_VERSION})"
 DEFAULT_JOINTS = 4
 MAX_JOINTS = 4
 DEFAULT_BAUD = 115200
