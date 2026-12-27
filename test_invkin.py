@@ -343,6 +343,15 @@ class AutopilotDwellTests(unittest.TestCase):
         dashboard._camera_autopilot_update([tag], 6.0)
         self.assertEqual(dashboard.picked, [])
 
+    def test_picks_tag_nearest_deposit_zone(self):
+        dashboard = self.make_dashboard("5")
+        dashboard._deposit_box_px = (300, 100, 340, 140)
+        near_tag = SimpleNamespace(tag_id=2, center_x=360.0, center_y=120.0)
+        far_tag = SimpleNamespace(tag_id=1, center_x=100.0, center_y=100.0)
+        dashboard._camera_autopilot_update([far_tag, near_tag], 0.0)
+        dashboard._camera_autopilot_update([far_tag, near_tag], 6.0)
+        self.assertEqual([obj.tag_id for obj in dashboard.picked], [2])
+
 
 class CameraPickAndPlaceRouteTests(unittest.TestCase):
     @staticmethod
@@ -403,6 +412,51 @@ class CameraPickAndPlaceRouteTests(unittest.TestCase):
 
         self.assertEqual(len(deposit), 3)
         self.assertEqual(deposit[2], 100.0)
+
+    def test_deposit_height_does_not_raise_pick_approach(self):
+        dashboard = self.make_dashboard()
+        pick = (120.0, 40.0, 0.0)
+
+        low, _ = dashboard._camera_pick_and_place_instructions(
+            pick, (120.0, -40.0, 0.0), 40
+        )
+        high, _ = dashboard._camera_pick_and_place_instructions(
+            pick, (120.0, -40.0, 60.0), 40
+        )
+
+        low_raw = [ins.raw for ins in low]
+        high_raw = [ins.raw for ins in high]
+        close_low = next(i for i, r in enumerate(low_raw) if r.startswith("J5 17"))
+        close_high = next(i for i, r in enumerate(high_raw) if r.startswith("J5 17"))
+        self.assertEqual(low_raw[:close_low], high_raw[:close_high])
+        self.assertNotEqual(low_raw[close_low:], high_raw[close_high:])
+
+    def test_deposit_height_override_is_used(self):
+        dashboard = RobotDashboard.__new__(RobotDashboard)
+        dashboard._deposit_box_px = (450, 240, 550, 280)
+        picker = RobotCameraPicker()
+        picker.origin = (500.0, 260.0)
+        dashboard.camera_picker = picker
+        dashboard.ik_deposit_z_var = SimpleNamespace(get=lambda: "55")
+
+        deposit = dashboard._camera_deposit_center_mm(30.0)
+
+        self.assertEqual(deposit[2], 55.0)
+
+    def test_out_of_reach_tag_is_rejected(self):
+        dashboard = self.make_dashboard()
+        picker = RobotCameraPicker()
+        picker.origin = (500.0, 260.0)
+        picker.frame_angle_rad = 0.0
+        dashboard.camera_picker = picker
+        reach_mm = dashboard.ik.reach() * 1000.0
+        near_px = picker.robot_mm_to_pixel(120.0, 0.0)
+        far_px = picker.robot_mm_to_pixel(reach_mm + 500.0, 0.0)
+        near = SimpleNamespace(center_x=near_px[0], center_y=near_px[1])
+        far = SimpleNamespace(center_x=far_px[0], center_y=far_px[1])
+
+        self.assertTrue(dashboard._camera_object_reachable(near, 100.0))
+        self.assertFalse(dashboard._camera_object_reachable(far, 100.0))
 
     def test_pick_and_place_home_cycle_starts_and_ends_at_home(self):
         dashboard = self.make_dashboard()
