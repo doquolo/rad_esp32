@@ -5,7 +5,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-APP_TITLE = "EasyBot - RC 0.1"
+try:
+    from _version import GIT_REV
+except ImportError:
+    GIT_REV = "dev"
+
+APP_VERSION = f"1.0.0+{GIT_REV}"
+
+APP_TITLE = f"EasyBot - {APP_VERSION}"
 DEFAULT_JOINTS = 4
 MAX_JOINTS = 4
 DEFAULT_BAUD = 115200

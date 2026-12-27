@@ -192,7 +192,7 @@ class RobotDashboard:
         self.baud_var = tk.StringVar(value=str(DEFAULT_BAUD))
         self.viewer_mode_var = tk.StringVar(value="embedded")
         self.ik_urdf_var = tk.StringVar(value="")
-        self.status_var = tk.StringVar(value="Mô phỏng local – chưa kết nối ESP32")
+        self.status_var = tk.StringVar(value="Mô phỏng (Robot chưa kết nối)")
         self.urdf_var = tk.StringVar(value="Đang tải mô hình URDF…")
         self.heading_var = tk.StringVar(value="0.0°  |  N")
 
@@ -271,17 +271,6 @@ class RobotDashboard:
                 except (TypeError, ValueError):
                     self.autopilot_dwell_seconds = AUTOPILOT_DEFAULT_DWELL_S
                 self.autopilot_dwell_var.set(f"{self.autopilot_dwell_seconds:g}")
-                try:
-                    deposit_z = camera_cfg.get("deposit_z_mm")
-                    if deposit_z is None:
-                        self.ik_deposit_z_var.set("")
-                    else:
-                        deposit_z = float(deposit_z)
-                        if not math.isfinite(deposit_z):
-                            raise ValueError
-                        self.ik_deposit_z_var.set(f"{deposit_z:g}")
-                except (TypeError, ValueError):
-                    self.ik_deposit_z_var.set("")
             viewer_mode = cfg.get("viewer_mode", "embedded")
             self.viewer_mode_var.set(viewer_mode if viewer_mode in ("embedded", "external") else "embedded")
             if self.min_deg >= self.max_deg or self.gripper_min_deg >= self.gripper_max_deg:
@@ -339,7 +328,6 @@ class RobotDashboard:
                 "xy_offset_mm": list(self.camera_picker.xy_offset_mm),
                 "grip_clearance_mm": self.grip_clearance_mm,
                 "autopilot_dwell_s": self.autopilot_dwell_seconds,
-                "deposit_z_mm": self._camera_deposit_z_setting(),
             },
         }
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -415,20 +403,17 @@ class RobotDashboard:
         tab.rowconfigure(0, weight=1)
         body = ttk.Panedwindow(tab, orient="horizontal")
         body.grid(row=0, column=0, sticky="nsew")
-        jog_panel = ttk.Frame(body, padding=(3, 0, 6, 0), width=275)
+        # jog_panel = ttk.Frame(body, padding=(3, 0, 6, 0), width=275)
+        jog_panel = ttk.LabelFrame(tab, text="Joints", padding=6)
         self.ik_tab = ttk.Frame(body, padding=4)
         body.add(jog_panel, weight=1)
         body.add(self.ik_tab, weight=3)
-        ttk.Label(jog_panel, text="JOINTS", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 3))
+        
+        # ttk.Label(jog_panel, text="JOINTS", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 3))
         self.slider_container = ttk.Frame(jog_panel)
         self.slider_container.pack(fill="x", expand=False, pady=(1, 2))
         self._build_sliders()
         self._build_gripper_controls(jog_panel)
-        ttk.Label(jog_panel, text="Heading / J1", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(7, 0))
-        ttk.Label(jog_panel, textvariable=self.heading_var).pack(anchor="w")
-        ttk.Label(jog_panel, text="The 3D view shows the approximate outer reach. "
-                  "Targets also respect all joint limits.", wraplength=255,
-                  justify="left").pack(anchor="w", pady=(4, 0))
         self._build_ik_tab(self.ik_tab)
 
     def _build_program_tab(self, tab: ttk.Frame) -> None:
@@ -466,7 +451,7 @@ class RobotDashboard:
         options = ttk.Frame(self.prog_tab)
         options.grid(row=3, column=0, sticky="ew")
         ttk.Checkbutton(options, text="Repeat program", variable=self.repeat_var).pack(side="left")
-        ttk.Checkbutton(options, text="Dry run — do not send UART",
+        ttk.Checkbutton(options, text="Dry run",
                         variable=self.dry_run_var).pack(side="left", padx=12)
 
         syntax = ttk.LabelFrame(self.prog_tab, text="Quick syntax", padding=5)
@@ -507,18 +492,11 @@ class RobotDashboard:
             controls, text="Move to target · Enter", command=self._camera_move_target
         )
         self.camera_move_btn.pack(side="left", padx=4)
-        ttk.Label(controls, text="Z plane (mm)").pack(side="left", padx=(14, 3))
-        ttk.Entry(controls, textvariable=self.ik_pick_z_var, width=7).pack(side="left")
-        ttk.Label(controls, text="Deposit Z (mm)").pack(side="left", padx=(10, 3))
-        ttk.Entry(controls, textvariable=self.ik_deposit_z_var, width=7).pack(side="left")
-        ttk.Label(controls, text="Move speed %").pack(side="left", padx=(12, 3))
-        ttk.Spinbox(
-            controls, from_=MIN_MOTION_SPEED_PERCENT, to=MAX_MOTION_SPEED_PERCENT,
-            increment=10, width=6, textvariable=self.ik_speed_var
-        ).pack(side="left")
+        
 
         detect_controls = ttk.LabelFrame(tab, text="Object pick mode", padding=(5, 3))
         detect_controls.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        
         ttk.Radiobutton(
             detect_controls,
             text="Manual pick",
@@ -562,14 +540,17 @@ class RobotDashboard:
             text="Vision align (exp)",
             variable=self.camera_vision_align_var,
         )
+        
         self.vision_align_check.pack(side="left", padx=(10, 2))
-        ttk.Label(
-            detect_controls,
-            text="Only AprilTags (tagStandard41h12) are marked; other items are ignored. "
-                 "Click a tag to pick it (✓). Drag a rectangle to define the deposit zone, "
-                 "then press Enter to pick & place.",
-            foreground="#667085",
-        ).pack(side="left", padx=8)
+        
+        ttk.Label(detect_controls, text="Z plane (mm)").pack(side="left", padx=(14, 3))
+        ttk.Entry(detect_controls, textvariable=self.ik_pick_z_var, width=7).pack(side="left")
+        ttk.Label(detect_controls, text="Move speed %").pack(side="left", padx=(12, 3))
+        ttk.Spinbox(
+            detect_controls, from_=MIN_MOTION_SPEED_PERCENT, to=MAX_MOTION_SPEED_PERCENT,
+            increment=10, width=6, textvariable=self.ik_speed_var
+        ).pack(side="left")
+        
 
         grip_controls = ttk.LabelFrame(tab, text="J5 Grip", padding=(5, 3))
         grip_controls.grid(row=2, column=0, sticky="ew", pady=(0, 5))
@@ -609,14 +590,9 @@ class RobotDashboard:
         ttk.Button(
             grip_controls, text="⚙ Grip settings", command=self.open_gripper_settings
         ).pack(side="left", padx=(8, 3))
-        ttk.Label(
-            grip_controls,
-            text="Close angle sets the grip position; force is not measured.",
-            foreground="#667085",
-        ).pack(side="left", padx=8)
 
         status = ttk.Frame(tab)
-        status.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        status.grid(row=5, column=0, sticky="ew", pady=(4, 0))
         ttk.Label(status, textvariable=self.camera_feed_status_var).pack(anchor="w")
         self.camera_progress = ttk.Progressbar(
             status, mode="indeterminate", length=110, maximum=100
@@ -1793,19 +1769,12 @@ class RobotDashboard:
         self._detected_objects_at = now
         exclude_mask = self._camera_robot_exclusion_mask(frame.shape)
         try:
-            objects = detect_apriltag_objects(
+            self._detected_objects = detect_apriltag_objects(
                 frame, exclude_mask=exclude_mask
             )
         except RuntimeError as exc:
-            objects = []
+            self._detected_objects = []
             self.camera_action_status_var.set(str(exc))
-        plane_z_mm = self._ik_2d_height_mm()
-        if self.camera_picker.origin is not None and plane_z_mm is not None:
-            objects = [
-                obj for obj in objects
-                if self._camera_object_reachable(obj, plane_z_mm)
-            ]
-        self._detected_objects = objects
         autopilot_var = getattr(self, "camera_autopilot_var", None)
         if (
             autopilot_var is not None
@@ -1864,24 +1833,6 @@ class RobotDashboard:
         x1, y1, x2, y2 = box
         return x1 <= x <= x2 and y1 <= y <= y2
 
-    def _camera_object_reachable(self, obj, plane_z_mm: float) -> bool:
-        """Return whether the tag's XY/Z is solvable by IK (reachable)."""
-        origin = self.camera_picker.origin
-        if origin is None:
-            return True
-        try:
-            x_mm, y_mm = self.camera_picker.pixel_to_robot_mm(
-                obj.center_x, obj.center_y
-            )
-            q_reference = self._ik_current_q()
-            q, _message = self.ik.solve(
-                (x_mm / 1000.0, y_mm / 1000.0, plane_z_mm / 1000.0),
-                q_reference,
-            )
-        except Exception:
-            return True
-        return q is not None
-
     def _camera_autopilot_update(self, objects: list, now: float) -> None:
         deposit_box = self._deposit_box_px
         dwell = self._camera_autopilot_dwell_seconds()
@@ -1911,13 +1862,6 @@ class RobotDashboard:
                 self._autopilot_track[key] = (now, obj.center_x, obj.center_y)
             return
 
-        deposit_center = None
-        if deposit_box is not None:
-            deposit_center = (
-                (deposit_box[0] + deposit_box[2]) / 2.0,
-                (deposit_box[1] + deposit_box[3]) / 2.0,
-            )
-        ready: list[tuple[float, object]] = []
         for key, obj in present.items():
             entry = self._autopilot_track.get(key)
             if entry is None:
@@ -1932,17 +1876,8 @@ class RobotDashboard:
                 # Restart the timer so a tag that cannot be picked yet (no deposit
                 # zone, not armed, ...) waits another dwell before retrying.
                 self._autopilot_track[key] = (now, obj.center_x, obj.center_y)
-                distance = 0.0
-                if deposit_center is not None:
-                    distance = math.hypot(
-                        obj.center_x - deposit_center[0],
-                        obj.center_y - deposit_center[1],
-                    )
-                ready.append((distance, obj))
-        if ready:
-            # Prefer the ready tag closest to the deposit zone.
-            ready.sort(key=lambda item: item[0])
-            self._camera_autopilot_pick(ready[0][1])
+                self._camera_autopilot_pick(obj)
+                return
 
     def _camera_autopilot_pick(self, obj) -> None:
         deposit_box = self._deposit_box_px
@@ -2472,20 +2407,6 @@ class RobotDashboard:
         )
         self.camera_action_status_var.set(self.ik_status_var.get())
 
-    def _camera_deposit_z_setting(self) -> float | None:
-        var = getattr(self, "ik_deposit_z_var", None)
-        if var is None:
-            return None
-        text = var.get()
-        if not self._is_num(text):
-            return None
-        value = float(text)
-        return value if math.isfinite(value) else None
-
-    def _camera_deposit_height_mm(self, fallback_mm: float) -> float:
-        value = self._camera_deposit_z_setting()
-        return value if value is not None else fallback_mm
-
     def _camera_deposit_center_mm(
         self, plane_z_mm: float
     ) -> tuple[float, float, float] | None:
@@ -2496,8 +2417,7 @@ class RobotDashboard:
         center_x = (box[0] + box[2]) / 2.0
         center_y = (box[1] + box[3]) / 2.0
         deposit_x, deposit_y = self.camera_picker.pixel_to_robot_mm(center_x, center_y)
-        deposit_z_mm = self._camera_deposit_height_mm(plane_z_mm)
-        return deposit_x, deposit_y, deposit_z_mm
+        return deposit_x, deposit_y, plane_z_mm
 
     def _camera_ik_route(
         self,
@@ -2616,25 +2536,23 @@ class RobotDashboard:
         pick = tuple(value / 1000 for value in pick_mm)
         deposit = tuple(value / 1000 for value in deposit_mm)
         clearance_m = self.grip_clearance_mm / 1000
-        # Approach the pick at pick height + clearance (grip unchanged).
-        pick_clearance_z = pick[2] + clearance_m
-        # Carry/travel over the deposit must clear the raised drop-off height.
-        carry_route_z = max(pick[2], deposit[2]) + clearance_m
         if start_at_pick:
             # Vision align already lowered the gripper onto the object.
+            route_z = max(pick[2], deposit[2]) + clearance_m
             pick_phases = []
         elif home_cycle:
             # The home pose is folded and high; lifting above it leaves the
-            # reachable workspace. Travel at pick height + clearance.
+            # reachable workspace. Travel at pick/deposit height + clearance.
+            route_z = max(pick[2], deposit[2]) + clearance_m
             pick_phases = [
-                ("Pick travel", (pick[0], pick[1], pick_clearance_z)),
+                ("Pick travel", (pick[0], pick[1], route_z)),
                 ("Pick lower", pick),
             ]
         else:
-            pick_route_z = max(current_tcp[2], pick[2]) + clearance_m
+            route_z = max(current_tcp[2], pick[2], deposit[2]) + clearance_m
             pick_phases = [
-                ("Pick lift", (current_tcp[0], current_tcp[1], pick_route_z)),
-                ("Pick travel", (pick[0], pick[1], pick_route_z)),
+                ("Pick lift", (current_tcp[0], current_tcp[1], route_z)),
+                ("Pick travel", (pick[0], pick[1], route_z)),
                 ("Pick lower", pick),
             ]
 
@@ -2649,8 +2567,8 @@ class RobotDashboard:
 
         more, servo, q, jump = self._camera_ik_route(
             [
-                ("Carry lift", (pick[0], pick[1], carry_route_z)),
-                ("Carry travel", (deposit[0], deposit[1], carry_route_z)),
+                ("Carry lift", (pick[0], pick[1], route_z)),
+                ("Carry travel", (deposit[0], deposit[1], route_z)),
                 ("Deposit lower", deposit),
             ],
             speed_percent, servo, q,
@@ -2663,7 +2581,7 @@ class RobotDashboard:
         ))
 
         more, servo, q, jump = self._camera_ik_route(
-            [("Retreat lift", (deposit[0], deposit[1], carry_route_z))],
+            [("Retreat lift", (deposit[0], deposit[1], route_z))],
             speed_percent, servo, q,
         )
         instructions.extend(more)
@@ -2859,7 +2777,7 @@ class RobotDashboard:
     def _ik_2d_view_changed(self) -> None:
         enabled = self.ik_2d_view_var.get()
         self.ik_view_frame.configure(
-            text="2D overhead · XY slice" if enabled else "3D robot · maximum kinematic reach"
+            text="2D overhead" if enabled else "3D robot · maximum kinematic reach"
         )
         self.expand_viewer_btn.configure(state="disabled" if enabled else "normal")
         self._ik_2d_needs_redraw = True
@@ -3368,15 +3286,15 @@ class RobotDashboard:
             self.joint_scales.append(scale)
 
     def _build_gripper_controls(self, parent: ttk.Frame) -> None:
-        panel = ttk.LabelFrame(parent, text="GRIPPER J5 – ĐIỀU KHIỂN KẸP", padding=7)
+        panel = ttk.LabelFrame(parent, text="J5 (Gripper)", padding=7)
         panel.pack(fill="x", pady=(5, 3))
         top = ttk.Frame(panel)
         top.pack(fill="x")
-        ttk.Label(top, text="Grip strength (position command)", font=("Segoe UI", 9, "bold")).pack(side="left")
-        ttk.Label(top, text="0% = mở / nhả    100% = đóng tối đa", foreground="#667085").pack(side="left", padx=8)
-        self.gripper_level_label = ttk.Label(top, text="0%", width=6, anchor="e")
-        self.gripper_level_label.pack(side="right")
-
+        ttk.Label(top, text="Grip strength", font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.gripper_level_label = ttk.Label(panel, text="0%", width=6, anchor="w")
+        # self.gripper_level_label.pack(side="bottom")
+        self.gripper_level_label.pack(fill="x", padx=3)
+        
         self.gripper_scale = tk.Scale(panel, from_=0, to=100, orient="horizontal", resolution=1,
                                       variable=self.gripper_level_var, showvalue=False,
                                       command=self._gripper_preview, length=220)
@@ -3389,8 +3307,6 @@ class RobotDashboard:
         self.gripper_toggle_btn = ttk.Button(actions, text="Toggle", command=self.toggle_gripper)
         self.gripper_toggle_btn.pack(side="left", padx=4)
         ttk.Button(actions, text="Close", command=lambda: self._set_gripper_level(100, send=True)).pack(side="left")
-        ttk.Label(panel, text="Set OPEN/CLOSE angles in Settings. Position command only; no force feedback.",
-                  wraplength=255).pack(anchor="w", pady=(3, 0))
 
     def _gripper_angle_for_level(self, level: float) -> float:
         level = max(0.0, min(100.0, float(level)))
@@ -3896,7 +3812,6 @@ class RobotDashboard:
         self.ik_path_max_jump = 0.0
         self.ik_sel: Optional[int] = None
         self.ik_pick_z_var = tk.StringVar(value="100")
-        self.ik_deposit_z_var = tk.StringVar(value="")
         self.ik_j4_trim_var = tk.DoubleVar(value=0.0)   # slider value (pending)
         self.ik_trim_deg = 0.0                          # applied hand-pitch trim (Revolute_5 / J4)
         self.ik_3d_var = tk.StringVar(value="3D viewer: chưa tải URDF")
@@ -4016,7 +3931,7 @@ class RobotDashboard:
         grey = "#667085"
 
         # ---- jog XYZ (top-left)
-        jog = ttk.LabelFrame(tab, text="JOG XYZ – tay kẹp song song mặt đất", padding=6)
+        jog = ttk.LabelFrame(tab, text="Jog", padding=6)
         jog.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         ttk.Label(jog, textvariable=self.ik_tcp_var, font=("Consolas", 9, "bold")).pack(anchor="w")
         step_row = ttk.Frame(jog)
@@ -4038,10 +3953,8 @@ class RobotDashboard:
             ttk.Entry(goto, textvariable=self.ik_goto_vars[i], width=7).pack(side="left", padx=(1, 4))
             self.ik_goto_vars[i].trace_add("write", lambda *_: self._ik_update_target_preview())
         ttk.Button(goto, text="Đi tới", width=6, command=self.ik_goto_fields).pack(side="left")
-        ttk.Label(jog, text="XYZ in mm · targets are checked against reach and joint limits",
-                  foreground=grey, wraplength=250).pack(anchor="w")
-        ttk.Label(jog, textvariable=self.ik_status_var, wraplength=220, foreground="#175cd3").pack(anchor="w", pady=(4, 0))
-        trim = ttk.LabelFrame(jog, text="Revolute_5 (J4) – nghiêng tay kẹp, TCP giữ nguyên", padding=4)
+        ttk.Label(jog, textvariable=self.ik_status_var, wraplength=300, foreground="#175cd3").pack(anchor="w", pady=(4, 0))
+        trim = ttk.LabelFrame(jog, text="Revolute_5 (J4)", padding=4)
         trim.pack(fill="x", pady=(6, 0))
         ttk.Scale(trim, from_=self.min_deg, to=self.max_deg, variable=self.ik_j4_trim_var,
                   orient="horizontal").pack(fill="x")
@@ -4054,7 +3967,7 @@ class RobotDashboard:
         self.ik_pick_z_var.trace_add("write", lambda *_: self._ik_2d_height_changed())
 
         # ---- embedded URDF viewer and reach preview
-        views = ttk.LabelFrame(tab, text="3D robot · maximum kinematic reach", padding=3)
+        views = ttk.LabelFrame(tab, text="3D robot", padding=3)
         views.grid(row=0, column=1, sticky="nsew")
         views.columnconfigure(0, weight=1)
         views.rowconfigure(0, weight=1)
@@ -4765,7 +4678,7 @@ class RobotDashboard:
         arm = self.ik.fk(q)
         tcp = arm[-1]
         self.ik_tcp_var.set(f"TCP  X {tcp[0] * 1000:+7.1f}  Y {tcp[1] * 1000:+7.1f}  Z {tcp[2] * 1000:+7.1f} mm\n"
-                            f"Hand pitch {math.degrees(self.ik.hand_pitch(q) - self.ik.level):+6.1f}° (0 = song song mặt đất)")
+                            f"Hand pitch {math.degrees(self.ik.hand_pitch(q) - self.ik.level):+6.1f}°")
         self._ik_update_target_preview()
 
     def _poll_events(self) -> None:

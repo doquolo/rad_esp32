@@ -3,3 +3,4 @@ __pycache__
 .vscode
 temprunnerfile.py
 venv/
+_version.py
